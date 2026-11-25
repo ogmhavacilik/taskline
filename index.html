@@ -3,16 +3,27 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="google-script-url" content="https://script.google.com/macros/s/AKfycbzS1N1VPxG9fdon-4AxOEyAwd999s2_qf9ZfjqPdSdmG29aNnSD0FygizNuvReMfZrf/exec" />
+  <meta name="google-script-url" content="https://script.google.com/macros/s/AKfycbwyJ9sgEJMntB-vihFlJXfvRBTZDkXKUpadEPjlUxx3ipsG852IdrcqEmfKZF9gKmPh/exec" />
   <meta name="excel-script-url" content="https://script.google.com/macros/s/AKfycbys4kKFJI87wbn155z6jphH7D5qgC45FWUvzzxi9n4-YfYDdRxY72fMWTaTGMxvkXqN-g/exec" />
   <meta name="draft-script-url" content="https://script.google.com/macros/s/AKfycbxk1H3J_nJ7TaG3UNXq6IqWZy1NKwqSzKjKHPId9h9o5656c9ziUi-T90K27DPD7zTB/exec" />
   <title>Task Line</title>
+  <meta name="description" content="Talep ve İş Akış Takip Sistemi" />
+  <meta property="og:title" content="Task Line" />
+  <meta property="og:description" content="Talep ve İş Akış Takip Sistemi" />
   
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
   
   <!-- XLSX Library (Excel İşlemleri İçin) -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+  <!-- PDF.js Library (Tarayıcı İçi PDF Ön İzleme ve Sarı Vurgulu Koordinat Okuma İçin) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script>
+    if (typeof window !== 'undefined' && window.pdfjsLib) {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    }
+  </script>
   
   <!-- React ve ReactDOM (UMD Builds) -->
   <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
@@ -141,7 +152,7 @@
     UYGULAMA KODU 
   -->
   <script type="text/babel" data-presets="custom-react">
-    const { useState, useEffect, useRef, useCallback } = React;
+    const { useState, useEffect, useRef, useCallback, useMemo } = React;
 
     // ==========================================
     // BÖLÜM 1: TİPLER, SABİTLER VE API (TYPES, CONSTANTS & API)
@@ -164,6 +175,20 @@
 
     const normalizeTrText = (val) => String(val || '').trim().toLocaleUpperCase('tr-TR');
 
+    const SIGNED_DOC_DEFAULT_FOLDER_URL = 'https://bulut.ogm.gov.tr/app/tr-TR/Klasor/Paylas/OGMDrive/4324a6cd-7f8a-4c6b-86bc-92e0990d26c3';
+
+    const isGenericDefaultDocumentUrl = (url) => {
+      const trimmed = String(url || '').trim();
+      if (!trimmed) return false;
+      const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      const normalized = withProto.replace(/\/+$/, '').toLowerCase();
+      return (
+        normalized === 'https://bulut.ogm.gov.tr/sartnameler' ||
+        normalized === 'http://bulut.ogm.gov.tr/sartnameler' ||
+        normalized === SIGNED_DOC_DEFAULT_FOLDER_URL.toLowerCase()
+      );
+    };
+
     const normalizeDraftRow = (raw, idx) => {
       if (!raw || typeof raw !== 'object') return null;
       const getField = (...keys) => {
@@ -174,6 +199,9 @@
         }
         return '';
       };
+      const rawDocLink = getField('belgeLinki', 'BELGE LİNKİ', 'BELGE LINKI', 'belge_linki');
+      const rawUploadDate = getField('belgeYuklemeTarihi', 'BELGE YÜKLEME TARİHİ', 'BELGE YUKLEME TARIHI', 'OLUŞTURMA TARİHİ', 'belge_yukleme_tarihi');
+      const cleanUploadDate = /^[-–—]+$/.test(rawUploadDate) ? '' : rawUploadDate;
       return {
         rowIndex: raw.rowIndex ? Number(raw.rowIndex) : (idx + 2),
         talepNo: getField('talepNo', 'TALEP NO (YYYY-SIRA NO)', 'TALEP NO', 'talep_no'),
@@ -186,12 +214,11 @@
         tarih: getField('tarih', 'TARİH', 'date'),
         durum: getField('durum', 'DURUM', 'status'),
         islakImzaliBelge: getField('islakImzaliBelge', 'ISLAK İMZALI BELGE', 'ISLAK IMZALI BELGE', 'islak_imzali_belge'),
-        belgeYuklemeTarihi: getField('belgeYuklemeTarihi', 'BELGE YÜKLEME TARİHİ', 'BELGE YUKLEME TARIHI', 'OLUŞTURMA TARİHİ', 'belge_yukleme_tarihi'),
-        belgeLinki: getSafeDocumentUrl(getField('belgeLinki', 'BELGE LİNKİ', 'BELGE LINKI', 'belge_linki'))
+        belgeYuklemeTarihi: cleanUploadDate,
+        belgeLinki: getSafeDocumentUrl(rawDocLink),
+        hasGenericDefaultLink: isGenericDefaultDocumentUrl(rawDocLink)
       };
     };
-
-    const SIGNED_DOC_DEFAULT_FOLDER_URL = 'https://bulut.ogm.gov.tr/app/tr-TR/Klasor/Paylas/OGMDrive/4324a6cd-7f8a-4c6b-86bc-92e0990d26c3';
 
     const foldTrForCheck = (val) => String(val || '')
       .trim()
@@ -209,13 +236,19 @@
     const isSignedColJUploaded = (val) => {
       const f = foldTrForCheck(val);
       if (!f) return false;
+      if (f.startsWith('HTTP') && isGenericDefaultDocumentUrl(val)) return false;
       return f.includes('YUKLENDI') || f.includes('BELGE GOR') || f.startsWith('HTTP');
     };
 
     const hasSignedDocument = (draft) => {
       if (!draft) return false;
+      const safeDocUrl = getSafeDocumentUrl(draft.belgeLinki);
+      if (safeDocUrl) return true;
+      if (draft.hasGenericDefaultLink || isGenericDefaultDocumentUrl(draft.belgeLinki)) {
+        return false;
+      }
       if (isSignedColJUploaded(draft.islakImzaliBelge)) return true;
-      return Boolean(draft.belgeYuklemeTarihi && draft.belgeLinki);
+      return false;
     };
 
     function getSafeDocumentUrl(url) {
@@ -223,8 +256,8 @@
       if (!trimmed) return '';
       if (/^javascript:/i.test(trimmed)) return '';
       const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
-      if (/^https?:\/\/bulut\.ogm\.gov\.tr\/sartnameler\/?$/i.test(withProto)) {
-        return SIGNED_DOC_DEFAULT_FOLDER_URL;
+      if (isGenericDefaultDocumentUrl(withProto)) {
+        return '';
       }
       return withProto;
     }
@@ -247,18 +280,19 @@
         if (candidateUrls.length === 0) throw new Error("Taslak Portal URL bulunamadı");
 
         const parseDraftResponse = (json) => {
-          if (!json) return { list: null, outOfTrackingList: null, needsUpdate: true };
+          if (!json) return { list: null, outOfTrackingList: null, linkedDocs: null, needsUpdate: true };
           if (json.status === 'error') throw new Error(json.message || 'Taslak verisi alınamadı');
           const rawList = Array.isArray(json.data) ? json.data : (Array.isArray(json.drafts) ? json.drafts : (Array.isArray(json) ? json : null));
           if (!rawList) {
-            return { list: null, outOfTrackingList: null, needsUpdate: true, rawMessage: json.message || '' };
+            return { list: null, outOfTrackingList: null, linkedDocs: null, needsUpdate: true, rawMessage: json.message || '' };
           }
           const validRows = rawList
             .map((r, i) => normalizeDraftRow(r, i))
             .filter(r => r && (r.talepNo || r.formBasligi || r.malzemeOzet));
           const pendingList = validRows.filter(r => !r.durum || isDraftPendingStatus(r.durum));
           const outOfTrackingList = validRows.filter(r => r.durum && isDraftOutOfTrackingStatus(r.durum));
-          return { list: pendingList, outOfTrackingList, needsUpdate: false };
+          const linkedDocs = validRows.filter(r => Boolean(getSafeDocumentUrl(r.belgeLinki)));
+          return { list: pendingList, outOfTrackingList, linkedDocs, needsUpdate: false };
         };
 
         const tryUrl = async (baseUrl) => {
@@ -278,7 +312,7 @@
                 const getJson = JSON.parse(text);
                 const parsedGet = parseDraftResponse(getJson);
                 if (!parsedGet.needsUpdate) {
-                  return { drafts: parsedGet.list, outOfTrackingDrafts: parsedGet.outOfTrackingList || [], scriptNeedsUpdate: false };
+                  return { drafts: parsedGet.list, outOfTrackingDrafts: parsedGet.outOfTrackingList || [], linkedDocs: parsedGet.linkedDocs || [], scriptNeedsUpdate: false };
                 }
               }
             }
@@ -299,9 +333,9 @@
           const postJson = await postRes.json();
           const parsedPost = parseDraftResponse(postJson);
           if (!parsedPost.needsUpdate) {
-            return { drafts: parsedPost.list, outOfTrackingDrafts: parsedPost.outOfTrackingList || [], scriptNeedsUpdate: false };
+            return { drafts: parsedPost.list, outOfTrackingDrafts: parsedPost.outOfTrackingList || [], linkedDocs: parsedPost.linkedDocs || [], scriptNeedsUpdate: false };
           }
-          return { drafts: [], outOfTrackingDrafts: [], scriptNeedsUpdate: true };
+          return { drafts: [], outOfTrackingDrafts: [], linkedDocs: [], scriptNeedsUpdate: true };
         };
 
         let lastError = null;
@@ -310,6 +344,13 @@
             const res = await tryUrl(candidate);
             if (!res.scriptNeedsUpdate) {
               resolvedDraftScriptUrl = candidate;
+              try {
+                localStorage.setItem('task_line_drafts_cache', JSON.stringify({
+                  drafts: res.drafts || [],
+                  outOfTrackingDrafts: res.outOfTrackingDrafts || [],
+                  linkedDocs: res.linkedDocs || []
+                }));
+              } catch (e) {}
               return res;
             }
           } catch (err) {
@@ -317,8 +358,23 @@
           }
         }
 
+        try {
+          const cachedDraftsRaw = localStorage.getItem('task_line_drafts_cache');
+          if (cachedDraftsRaw) {
+            const cachedDrafts = JSON.parse(cachedDraftsRaw);
+            if (cachedDrafts && (Array.isArray(cachedDrafts.drafts) || Array.isArray(cachedDrafts.outOfTrackingDrafts))) {
+              return {
+                drafts: cachedDrafts.drafts || [],
+                outOfTrackingDrafts: cachedDrafts.outOfTrackingDrafts || [],
+                linkedDocs: cachedDrafts.linkedDocs || [],
+                scriptNeedsUpdate: false
+              };
+            }
+          }
+        } catch (e) {}
+
         if (lastError && candidateUrls.length === 1) throw lastError;
-        return { drafts: [], outOfTrackingDrafts: [], scriptNeedsUpdate: true };
+        return { drafts: [], outOfTrackingDrafts: [], linkedDocs: [], scriptNeedsUpdate: true };
       },
 
       approveDraft: async ({ rowIndex, talepNo, ebysNumber }) => {
@@ -785,6 +841,11 @@
         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2.5} stroke="currentColor" className={className}>
           <path strokeLinecap="round" strokeLinejoin="round" d="M13.5 4.5 21 12m0 0-7.5 7.5M21 12H3" />
         </svg>
+      ),
+      LayoutList: ({ className = "w-5 h-5" }) => (
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" className={className}>
+          <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5" />
+        </svg>
       )
     };
 
@@ -1003,6 +1064,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
         );
       }
 
+      const isDocUploadNoteText = /^EVRAK YÜKLENDİ\b/i.test(formattedText) || /TIKLA GÖR\s*:/i.test(formattedText);
       const urlRegex = /(https?:\/\/[^\s<>\n\]\)]+|www\.[^\s<>\n\]\)]+)/gi;
       const parts = formattedText.split(urlRegex);
       return parts.map((part, index) => {
@@ -1014,15 +1076,20 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
               href={href} 
               target="_blank" 
               rel="noopener noreferrer" 
-              className="text-blue-600 hover:text-blue-800 underline font-bold transition-colors cursor-pointer break-all inline-flex items-center gap-0.5 mx-0.5 bg-blue-50/80 hover:bg-blue-100 px-1 py-0.5 rounded border border-blue-200"
+              className={isDocUploadNoteText
+                ? "text-emerald-800 hover:text-white underline-offset-2 font-black transition-colors cursor-pointer inline-flex items-center gap-1 mx-1 bg-emerald-100 hover:bg-emerald-600 px-2.5 py-0.5 rounded-md border border-emerald-400 shadow-sm"
+                : "text-blue-600 hover:text-blue-800 underline font-bold transition-colors cursor-pointer break-all inline-flex items-center gap-0.5 mx-0.5 bg-blue-50/80 hover:bg-blue-100 px-1 py-0.5 rounded border border-blue-200"}
               onClick={(e) => e.stopPropagation()}
             >
-              {part}
+              {isDocUploadNoteText ? 'TIKLA GÖR' : part}
               <svg className="w-3.5 h-3.5 inline-block ml-0.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                 <path strokeLinecap="round" strokeLinejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
               </svg>
             </a>
           );
+        }
+        if (isDocUploadNoteText) {
+          return part.replace(/TIKLA GÖR\s*:\s*$/i, '');
         }
         return part;
       });
@@ -1238,13 +1305,16 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
     // --- Zengin Metin Editörü (Rich Text Editor) ---
     const RichTextEditor = ({ value, onChange, placeholder = "Metin giriniz...", minHeight = "80px", className = "" }) => {
       const editorRef = useRef(null);
-      const lastValueRef = useRef(value);
+      const lastValueRef = useRef(undefined);
 
       useEffect(() => {
         if (editorRef.current) {
-          if (value !== lastValueRef.current) {
-            lastValueRef.current = value || '';
-            editorRef.current.innerHTML = value || '';
+          const normalized = value || '';
+          if (lastValueRef.current === undefined || normalized !== lastValueRef.current) {
+            lastValueRef.current = normalized;
+            if (editorRef.current.innerHTML !== normalized) {
+              editorRef.current.innerHTML = normalized;
+            }
           }
         }
       }, [value]);
@@ -2764,6 +2834,1031 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
       );
     };
 
+    const extractLast8EbysDigits = (raw) => {
+      const str = String(raw || '').trim();
+      if (!str || str === 'BULUNAMADI') return '';
+      const afterColon = str.includes(':') ? str.split(':').slice(1).join(':') : str;
+      const allHyphen8 = [...afterColon.matchAll(/-\s*(\d{8})\b/g)];
+      if (allHyphen8.length > 0) {
+        return allHyphen8[allHyphen8.length - 1][1];
+      }
+      const digits = afterColon.replace(/\D/g, '');
+      return digits.length >= 8 ? digits.slice(-8) : digits;
+    };
+
+    const parsePdfDateStrict = (raw) => {
+      const str = String(raw || '').trim();
+      if (!str || str === 'BELİRTİLMEMİŞ') return { display: '', iso: '' };
+      const dmy = str.match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
+      if (dmy) {
+        let d = parseInt(dmy[1], 10);
+        let m = parseInt(dmy[2], 10);
+        const y = parseInt(dmy[3], 10);
+        if (m > 12 && d <= 12) { const tmp = d; d = m; m = tmp; }
+        if (y >= 1900 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+          const dd = String(d).padStart(2, '0');
+          const mm = String(m).padStart(2, '0');
+          return { display: `${dd}.${mm}.${y}`, iso: `${y}-${mm}-${dd}` };
+        }
+      }
+      const ymd = str.match(/(\d{4})[./-](\d{1,2})[./-](\d{1,2})/);
+      if (ymd) {
+        const y = parseInt(ymd[1], 10);
+        const m = parseInt(ymd[2], 10);
+        const d = parseInt(ymd[3], 10);
+        if (y >= 1900 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+          const dd = String(d).padStart(2, '0');
+          const mm = String(m).padStart(2, '0');
+          return { display: `${dd}.${mm}.${y}`, iso: `${y}-${mm}-${dd}` };
+        }
+      }
+      return { display: '', iso: '' };
+    };
+
+    // Tek dosya (standalone index.html) çalışma desteği için yerel Türkçe EBYS metin çözümleyici & özetleyici
+    const extractEbysBodySegmentsLocally = (extractedText) => {
+      const rawLines = String(extractedText || '')
+        .split(/\r?\n/)
+        .map(l => l.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+      if (rawLines.length === 0) return { bodySentences: [], attachmentLines: [] };
+
+      let startIdx = 0;
+      let foundRecipient = false;
+      for (let i = 0; i < rawLines.length; i++) {
+        const line = rawLines[i];
+        if (/(BAŞKANLIĞINA|MÜDÜRLÜĞÜNE|MAKAMINA|VALİLİĞİNE|BAKANLIĞINA|KOMUTANLIĞINA|GENEL MÜDÜRLÜĞÜNE)\s*$/i.test(line)) {
+          startIdx = i + 1;
+          foundRecipient = true;
+          break;
+        }
+      }
+      if (!foundRecipient) {
+        for (let i = 0; i < rawLines.length; i++) {
+          if (/^konu\s*:/i.test(rawLines[i])) {
+            startIdx = i + 1;
+            while (startIdx < rawLines.length && rawLines[startIdx].length < 55 && !/[.!?]$/.test(rawLines[startIdx]) && !/^(genel|bu |talep|ilgi)/i.test(rawLines[startIdx])) {
+              startIdx++;
+            }
+            break;
+          }
+        }
+      }
+
+      const bodyLines = [];
+      const attachmentLines = [];
+      let inAttachments = false;
+      for (let i = startIdx; i < rawLines.length; i++) {
+        const line = rawLines[i];
+        const lower = line.toLocaleLowerCase('tr-TR');
+        if (
+          lower.includes('doğrulama kodu') ||
+          lower.includes('belge doğrulama') ||
+          lower.includes('güvenli elektronik imza') ||
+          lower.includes('kep adresi') ||
+          lower.includes('e-imzalıdır') ||
+          lower.includes('bilgi için:') ||
+          /^t\.c\.$/.test(lower) ||
+          /^\d+\s*\/\s*\d+$/.test(lower)
+        ) {
+          break;
+        }
+        if (/^ek\s*:?$/i.test(line) || /^ekler\s*:?$/i.test(line)) {
+          inAttachments = true;
+          continue;
+        }
+        if (inAttachments || /^ek[-\s]*\d+\s*[-:]/i.test(line)) {
+          inAttachments = true;
+          if (!/(şube müdürü|daire başkanı|genel müdür|imza)/i.test(lower)) {
+            attachmentLines.push(line);
+          }
+          continue;
+        }
+        if (/^(gereğini (arz|rica) ederim\.?|arz ederim\.?|rica ederim\.?)$/i.test(line)) {
+          continue;
+        }
+        if (
+          /^(şube müdürü|daire başkanı|genel müdür|genel müdür yardımcısı|mühendis|teknisyen|uzman|memur|başkan a\.|valİ a\.|müdür v\.)$/i.test(lower) ||
+          (i > startIdx && /^[A-ZÇĞİÖŞÜ][a-zçğıöşü]+(?:\s+[A-ZÇĞİÖŞÜ]{2,})+$/.test(line) && line.length < 40)
+        ) {
+          continue;
+        }
+        bodyLines.push(line);
+      }
+
+      const joinedBody = bodyLines
+        .join(' ')
+        .replace(/([a-zçğıöşüA-ZÇĞİÖŞÜ0-9])-\s+([a-zçğıöşüA-ZÇĞİÖŞÜ])/g, '$1$2')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      const bodySentences = joinedBody
+        ? joinedBody
+            .split(/(?<=[.!?])\s+(?=[A-ZÇĞİÖŞÜ0-9"'])/)
+            .map(s => s.trim())
+            .filter(s => s.length >= 12 && !/^(gereğini|arz ederim|rica ederim)/i.test(s))
+        : [];
+
+      return { bodySentences, attachmentLines };
+    };
+
+    const buildLocalTurkishEbysSummary = (extractedText, subject) => {
+      const { bodySentences, attachmentLines } = extractEbysBodySegmentsLocally(extractedText);
+      const selected = bodySentences.slice(0, 3).map(s => (/[.!?]$/.test(s) ? s : `${s}.`));
+
+      if (selected.length === 0 && subject) {
+        selected.push(`${subject.replace(/^konu\s*:\s*/i, '').trim()} kapsamında işlem yapılması talep edilmektedir.`);
+      }
+
+      if (attachmentLines.length > 0 && selected.length < 3) {
+        const cleanAtts = attachmentLines.slice(0, 3).join(', ');
+        selected.push(`Ekler: ${cleanAtts}.`);
+      }
+
+      return selected.join(' ').replace(/\s+/g, ' ').trim();
+    };
+
+    const analyzePdfLocallyInBrowser = (localInfo, fileName) => {
+      const extractedText = String(localInfo?.extractedText || '').trim();
+      const { bodySentences } = extractEbysBodySegmentsLocally(extractedText);
+      const summary = buildLocalTurkishEbysSummary(extractedText, localInfo?.subject || '');
+      const highlightedQuotes = bodySentences.slice(0, 3);
+      return {
+        ebysNumber: localInfo?.ebysNumber || '',
+        ebysDate: localInfo?.ebysDate || '',
+        ebysDateIso: localInfo?.ebysDateIso || '',
+        subject: localInfo?.subject || '',
+        summary: summary || (fileName ? `${fileName} belgesi üzerinden aktarılmıştır.` : ''),
+        highlightedQuotes,
+        regions: { ebysNumberBox: null, ebysDateBox: null, bodyBox: null }
+      };
+    };
+
+    // --- PdfHighlighterViewer (Tarayıcı Stili PDF Ön İzleme + Sarı Dolgu Vurgusu + Serbest Alan Seçimi) ---
+    const PdfHighlighterViewer = ({
+      fileBuffer,
+      fileUrl,
+      fileName,
+      aiResult,
+      selectionMode,
+      onChangeSelectionMode,
+      pendingSelection,
+      onSelectionCaptured
+    }) => {
+      const [numPages, setNumPages] = useState(0);
+      const [currentPage, setCurrentPage] = useState(1);
+      const [zoom, setZoom] = useState(1.15);
+      const [showSidebar, setShowSidebar] = useState(true);
+      const [viewMode, setViewMode] = useState('canvas'); // 'canvas' | 'iframe'
+      const [pageItems, setPageItems] = useState([]);
+      const [renderError, setRenderError] = useState('');
+      const [isRendering, setIsRendering] = useState(false);
+      const [dragBox, setDragBox] = useState(null);
+
+      const mainScrollRef = useRef(null);
+      const pageRefs = useRef({});
+      const canvasRefs = useRef({});
+      const thumbRefs = useRef({});
+      const dragStartRef = useRef(null);
+
+      const foldTr = (txt) => {
+        return String(txt || '')
+          .replace(/İ/g, 'i')
+          .replace(/I/g, 'ı')
+          .toLocaleLowerCase('tr-TR')
+          .replace(/ğ/g, 'g')
+          .replace(/ü/g, 'u')
+          .replace(/ş/g, 's')
+          .replace(/ı/g, 'i')
+          .replace(/ö/g, 'o')
+          .replace(/ç/g, 'c')
+          .replace(/\s+/g, ' ')
+          .trim();
+      };
+
+      const computeHighlightsForPage = useCallback((pageNum, textContent, viewport, currentAiResult) => {
+        const boxes = [];
+        const ebysNo = extractLast8EbysDigits(currentAiResult?.ebysNumber) || String(currentAiResult?.ebysNumber || '').trim();
+        const ebysDate = String(currentAiResult?.ebysDate || '').trim();
+        const quotes = Array.isArray(currentAiResult?.highlightedQuotes) ? currentAiResult.highlightedQuotes : [];
+        const regions = currentAiResult?.regions || {};
+        const customBoxes = currentAiResult?.customBoxes || {};
+        const items = (textContent && Array.isArray(textContent.items)) ? textContent.items : [];
+
+        const hasCustomEbys = customBoxes.ebys && customBoxes.ebys.pageNum === pageNum;
+        const hasCustomDate = customBoxes.date && customBoxes.date.pageNum === pageNum;
+        const hasCustomBody = customBoxes.body && customBoxes.body.pageNum === pageNum;
+
+        if (hasCustomEbys) {
+          boxes.push({ kind: 'ebys', label: 'EBYS NO', ...customBoxes.ebys });
+        }
+        if (hasCustomDate) {
+          boxes.push({ kind: 'date', label: 'TARİH', ...customBoxes.date });
+        }
+        if (hasCustomBody) {
+          boxes.push({ kind: 'body', label: 'ÖZETLENEN METİN', ...customBoxes.body });
+        }
+
+        // Metin katmanı varsa satır bazlı hassas koordinatları çıkar
+        if (items.length > 0 && window.pdfjsLib && window.pdfjsLib.Util && viewport) {
+          const positioned = [];
+          for (const item of items) {
+            if (!item.str || !item.str.trim()) continue;
+            const tx = window.pdfjsLib.Util.transform(viewport.transform, item.transform);
+            const fontHeight = Math.max(Math.hypot(tx[2], tx[3]), item.height * viewport.scale || 10);
+            const width = Math.max((item.width || 0) * viewport.scale, 6);
+            const left = tx[4];
+            const top = tx[5] - fontHeight * 0.85;
+            positioned.push({
+              str: item.str,
+              left,
+              top,
+              right: left + width,
+              bottom: top + fontHeight * 1.15,
+              height: fontHeight * 1.15,
+              centerY: top + fontHeight * 0.5
+            });
+          }
+
+          positioned.sort((a, b) => (Math.abs(a.centerY - b.centerY) < 6 ? a.left - b.left : a.centerY - b.centerY));
+          const lines = [];
+          for (const p of positioned) {
+            const lastLine = lines[lines.length - 1];
+            if (lastLine && Math.abs(lastLine.centerY - p.centerY) <= Math.max(6, p.height * 0.55)) {
+              lastLine.parts.push(p);
+              lastLine.left = Math.min(lastLine.left, p.left);
+              lastLine.top = Math.min(lastLine.top, p.top);
+              lastLine.right = Math.max(lastLine.right, p.right);
+              lastLine.bottom = Math.max(lastLine.bottom, p.bottom);
+              lastLine.text = lastLine.parts.map(x => x.str).join(' ').replace(/\s+/g, ' ').trim();
+            } else {
+              lines.push({
+                centerY: p.centerY,
+                left: p.left,
+                top: p.top,
+                right: p.right,
+                bottom: p.bottom,
+                parts: [p],
+                text: p.str.trim()
+              });
+            }
+          }
+
+          const foldedEbys = foldTr(ebysNo);
+          const foldedDate = foldTr(ebysDate);
+          const foldedQuotes = quotes.map(foldTr).filter(q => q.length >= 6);
+
+          let foundEbys = hasCustomEbys || Boolean(customBoxes.ebys);
+          let foundDate = hasCustomDate || Boolean(customBoxes.date);
+          let foundBody = hasCustomBody || Boolean(customBoxes.body);
+
+          // Sayı satırını bul (Sayfa 1 üst kısım)
+          let sayiLineIndex = -1;
+          for (let i = 0; i < lines.length; i++) {
+            const topPct = (lines[i].top / viewport.height) * 100;
+            const f = foldTr(lines[i].text);
+            if (pageNum === 1 && topPct < 42 && (f.startsWith('sayi') || /e-\d{4,}/.test(f) || (foldedEbys && foldedEbys !== 'bulunamadi' && f.includes(foldedEbys)))) {
+              sayiLineIndex = i;
+              break;
+            }
+          }
+
+          // Gövde başlangıç/bitiş sınırlarını bul (Sayfa 1 için)
+          let bodyStartIdx = -1;
+          let bodyEndIdx = -1;
+          for (let i = 0; i < lines.length; i++) {
+            const f = foldTr(lines[i].text);
+            if (bodyStartIdx === -1 && (f.includes('baskanligina') || f.includes('mudurlugune') || f.includes('makamina') || f.includes('genel mudurlugumuz'))) {
+              bodyStartIdx = f.includes('genel mudurlugumuz') ? i : i + 1;
+            }
+            if (bodyStartIdx !== -1 && i > bodyStartIdx && (f.includes('arz ederim') || f.includes('rica ederim') || f.includes('geregini') || f.includes('e-imzalidir') || f.startsWith('ek:') || f.startsWith('ek :'))) {
+              bodyEndIdx = f.includes('geregini') || f.includes('arz ederim') ? i : i - 1;
+              break;
+            }
+          }
+
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const fLine = foldTr(line.text);
+            const topPct = (line.top / viewport.height) * 100;
+            const leftPct = (line.left / viewport.width) * 100;
+            const widthPct = ((line.right - line.left) / viewport.width) * 100;
+            const heightPct = ((line.bottom - line.top) / viewport.height) * 100;
+
+            const isSayiLine = i === sayiLineIndex || (pageNum === 1 && topPct < 42 && ((foldedEbys && foldedEbys !== 'bulunamadi' && fLine.includes(foldedEbys)) || fLine.startsWith('sayi')));
+            if (isSayiLine && !hasCustomEbys && !customBoxes.ebys) {
+              // Sol tarafta Sayı satırında ":" işaretinden sonraki son 8 haneli EBYS numarasını vurgula
+              const codeParts = line.parts.filter(p => (p.left / viewport.width) < 0.65 && !/^say[ıi]\s*:?$/i.test(p.str.trim()));
+              const sayiParts = codeParts.length > 0 ? codeParts : line.parts.filter(p => (p.left / viewport.width) < 0.65);
+              if (sayiParts.length > 0) {
+                const targetPart =
+                  (ebysNo && ebysNo.length === 8 && sayiParts.find(p => p.str.includes(ebysNo))) ||
+                  [...sayiParts].reverse().find(p => /-\s*\d{8}\b/.test(p.str)) ||
+                  sayiParts[sayiParts.length - 1];
+
+                let sLeft = targetPart ? targetPart.left : Math.min(...sayiParts.map(p => p.left));
+                let sRight = targetPart ? targetPart.right : Math.max(...sayiParts.map(p => p.right));
+                const sTop = targetPart ? targetPart.top : Math.min(...sayiParts.map(p => p.top));
+                const sBottom = targetPart ? targetPart.bottom : Math.max(...sayiParts.map(p => p.bottom));
+
+                if (targetPart && targetPart.str.length > 0) {
+                  const partWidth = targetPart.right - targetPart.left;
+                  const str = targetPart.str;
+                  let startIdx = -1;
+                  let endIdx = -1;
+
+                  if (ebysNo && ebysNo.length >= 6) {
+                    const exactIdx = str.lastIndexOf(ebysNo);
+                    if (exactIdx !== -1) {
+                      startIdx = exactIdx;
+                      endIdx = exactIdx + ebysNo.length;
+                    }
+                  }
+                  if (startIdx === -1) {
+                    const afterColonStr = str.includes(':') ? str.slice(str.indexOf(':') + 1) : str;
+                    const offset = str.includes(':') ? str.indexOf(':') + 1 : 0;
+                    const allMatches = [...afterColonStr.matchAll(/-\s*(\d{8})\b/g)];
+                    if (allMatches.length > 0) {
+                      const lastMatch = allMatches[allMatches.length - 1];
+                      const matchedDigits = lastMatch[1];
+                      const relIdx = afterColonStr.lastIndexOf(matchedDigits);
+                      if (relIdx !== -1) {
+                        startIdx = offset + relIdx;
+                        endIdx = startIdx + matchedDigits.length;
+                      }
+                    }
+                  }
+                  if (startIdx !== -1 && endIdx > startIdx) {
+                    sLeft = targetPart.left + partWidth * (startIdx / str.length);
+                    sRight = targetPart.left + partWidth * (endIdx / str.length);
+                  }
+                }
+
+                boxes.push({
+                  kind: 'ebys',
+                  label: 'EBYS NO',
+                  top: (sTop / viewport.height) * 100 - 0.35,
+                  left: (sLeft / viewport.width) * 100 - 0.35,
+                  width: ((sRight - sLeft) / viewport.width) * 100 + 0.7,
+                  height: ((sBottom - sTop) / viewport.height) * 100 + 0.7
+                });
+                foundEbys = true;
+              }
+            }
+
+            // Sayı satırının tam hizasında sağ kenardaki tarih
+            const isAlignedRightDate = pageNum === 1 && topPct < 42 && !hasCustomDate && !customBoxes.date && (
+              (i === sayiLineIndex && line.parts.some(p => (p.left / viewport.width) >= 0.60 && /\d{1,2}[./-]\d{1,2}[./-]\d{4}/.test(p.str))) ||
+              (foldedDate && foldedDate !== 'belirtilmemis' && fLine.includes(foldedDate))
+            );
+            if (isAlignedRightDate) {
+              const dateParts = line.parts.filter(p => (p.left / viewport.width) >= 0.60 && (/\d{1,2}[./-]\d{1,2}[./-]\d{4}/.test(p.str) || (foldedDate && foldTr(p.str).includes(foldedDate))));
+              if (dateParts.length > 0) {
+                const dLeft = Math.min(...dateParts.map(p => p.left));
+                const dRight = Math.max(...dateParts.map(p => p.right));
+                const dTop = Math.min(...dateParts.map(p => p.top));
+                const dBottom = Math.max(...dateParts.map(p => p.bottom));
+                boxes.push({
+                  kind: 'date',
+                  label: 'TARİH',
+                  top: (dTop / viewport.height) * 100 - 0.35,
+                  left: (dLeft / viewport.width) * 100 - 0.4,
+                  width: ((dRight - dLeft) / viewport.width) * 100 + 0.8,
+                  height: ((dBottom - dTop) / viewport.height) * 100 + 0.7
+                });
+                foundDate = true;
+              }
+            }
+
+            // Konu satırı (":" işaretinden sonraki yazı ve alt devam satırları -> Talep Başlığı)
+            const isKonuLine = pageNum === 1 && topPct < 48 && /^konu\s*:/i.test(line.text);
+            if (isKonuLine) {
+              const konuParts = line.parts.filter(p => !/^konu\s*:?$/i.test(p.str.trim()));
+              if (konuParts.length > 0) {
+                const firstPart = konuParts[0];
+                let kLeft = firstPart.left;
+                if (firstPart.str.includes(':')) {
+                  const colonIdx = firstPart.str.indexOf(':');
+                  const afterColonStr = firstPart.str.slice(colonIdx + 1);
+                  const leadingSpaces = afterColonStr.length - afterColonStr.trimStart().length;
+                  const ratio = (colonIdx + 1 + leadingSpaces) / Math.max(1, firstPart.str.length);
+                  kLeft = firstPart.left + (firstPart.right - firstPart.left) * ratio;
+                }
+                const kRight = Math.max(...konuParts.map(p => p.right));
+                const kTop = Math.min(...konuParts.map(p => p.top));
+                const kBottom = Math.max(...konuParts.map(p => p.bottom));
+                boxes.push({
+                  kind: 'subject',
+                  label: 'TALEP BAŞLIĞI',
+                  labelPos: 'right',
+                  top: (kTop / viewport.height) * 100 - 0.3,
+                  left: (kLeft / viewport.width) * 100 - 0.3,
+                  width: ((kRight - kLeft) / viewport.width) * 100 + 0.6,
+                  height: ((kBottom - kTop) / viewport.height) * 100 + 0.6
+                });
+
+                let prevKonuTop = kTop;
+                const konuBaseLeft = line.left;
+                for (let k = i + 1; k < Math.min(lines.length, i + 4); k++) {
+                  const nextLine = lines[k];
+                  const nextTopPct = (nextLine.top / viewport.height) * 100;
+                  const dy = nextLine.top - prevKonuTop;
+                  const isStopKonu =
+                    dy > 24 * viewport.scale ||
+                    nextTopPct > 48 ||
+                    /^(ilgi|sayın|ek\s*:|dağıtım)/i.test(nextLine.text) ||
+                    /(başkanlığına|müdürlüğüne|makamına|valiliğine|bakanlığına|komutanlığına)\s*$/i.test(nextLine.text) ||
+                    (nextLine.text === nextLine.text.toLocaleUpperCase('tr-TR') && nextLine.text.length > 8 && nextLine.left > viewport.width * 0.25) ||
+                    nextLine.left < konuBaseLeft + 12 * viewport.scale;
+                  if (isStopKonu) break;
+                  boxes.push({
+                    kind: 'subject',
+                    label: '',
+                    top: (nextLine.top / viewport.height) * 100 - 0.25,
+                    left: (nextLine.left / viewport.width) * 100 - 0.3,
+                    width: ((nextLine.right - nextLine.left) / viewport.width) * 100 + 0.6,
+                    height: ((nextLine.bottom - nextLine.top) / viewport.height) * 100 + 0.5
+                  });
+                  prevKonuTop = nextLine.top;
+                }
+              }
+            }
+
+            // Gövde satırı veya okunan alıntılar
+            if (!hasCustomBody && !customBoxes.body) {
+              const matchesQuote = foldedQuotes.some(q => {
+                if (fLine.length < 10) return false;
+                const qWords = q.split(' ').filter(w => w.length >= 4);
+                if (qWords.length === 0) return false;
+                const matchCount = qWords.filter(w => fLine.includes(w)).length;
+                return fLine.includes(q.slice(0, 18)) || matchCount >= Math.min(3, qWords.length);
+              });
+
+              const inBodyRange = pageNum === 1 && bodyStartIdx !== -1 && i >= bodyStartIdx && (bodyEndIdx === -1 ? i <= bodyStartIdx + 12 : i <= bodyEndIdx) && topPct > 22 && topPct < 75;
+
+              if ((matchesQuote && topPct > 18 && topPct < 82) || inBodyRange) {
+                if (!fLine.startsWith('sayi') && !fLine.startsWith('konu') && !fLine.includes('t.c.') && !fLine.includes('orman genel') && !fLine.includes('baskanligina')) {
+                  boxes.push({
+                    kind: 'body',
+                    label: !foundBody ? 'ÖZETLENEN METİN' : '',
+                    top: topPct - 0.2,
+                    left: leftPct - 0.3,
+                    width: widthPct + 0.6,
+                    height: heightPct + 0.4
+                  });
+                  foundBody = true;
+                }
+              }
+            }
+          }
+
+          // Eğer metin katmanından biri bulunamadıysa AI bounding box fallback ekle
+          if (pageNum === 1) {
+            if (!foundEbys && Array.isArray(regions.ebysNumberBox)) {
+              const [ymin, xmin, ymax, xmax] = regions.ebysNumberBox;
+              boxes.push({ kind: 'ebys', label: 'EBYS NO', top: ymin / 10, left: xmin / 10, width: (xmax - xmin) / 10, height: (ymax - ymin) / 10 });
+            }
+            if (!foundDate && Array.isArray(regions.ebysDateBox)) {
+              const [ymin, xmin, ymax, xmax] = regions.ebysDateBox;
+              boxes.push({ kind: 'date', label: 'TARİH', top: ymin / 10, left: xmin / 10, width: (xmax - xmin) / 10, height: (ymax - ymin) / 10 });
+            }
+            if (!foundBody && Array.isArray(regions.bodyBox)) {
+              const [ymin, xmin, ymax, xmax] = regions.bodyBox;
+              boxes.push({ kind: 'body', label: 'ÖZETLENEN METİN', top: ymin / 10, left: xmin / 10, width: (xmax - xmin) / 10, height: (ymax - ymin) / 10 });
+            }
+          }
+          return boxes;
+        }
+
+        // Taranmış PDF (metin katmanı yok) -> Doğrudan AI koordinat kutularını çiz
+        if (pageNum === 1) {
+          if (!hasCustomEbys && !customBoxes.ebys && Array.isArray(regions.ebysNumberBox)) {
+            const [ymin, xmin, ymax, xmax] = regions.ebysNumberBox;
+            boxes.push({ kind: 'ebys', label: 'EBYS NO', top: ymin / 10, left: xmin / 10, width: (xmax - xmin) / 10, height: (ymax - ymin) / 10 });
+          }
+          if (!hasCustomDate && !customBoxes.date && Array.isArray(regions.ebysDateBox)) {
+            const [ymin, xmin, ymax, xmax] = regions.ebysDateBox;
+            boxes.push({ kind: 'date', label: 'TARİH', top: ymin / 10, left: xmin / 10, width: (xmax - xmin) / 10, height: (ymax - ymin) / 10 });
+          }
+          if (!hasCustomBody && !customBoxes.body && Array.isArray(regions.bodyBox)) {
+            const [ymin, xmin, ymax, xmax] = regions.bodyBox;
+            boxes.push({ kind: 'body', label: 'ÖZETLENEN METİN', top: ymin / 10, left: xmin / 10, width: (xmax - xmin) / 10, height: (ymax - ymin) / 10 });
+          }
+        }
+        return boxes;
+      }, []);
+
+      const buildNormTextItems = (textContent, viewport) => {
+        const items = (textContent && Array.isArray(textContent.items)) ? textContent.items : [];
+        if (!items.length || !window.pdfjsLib || !window.pdfjsLib.Util || !viewport) return [];
+        const res = [];
+        for (const item of items) {
+          if (!item.str || !item.str.trim()) continue;
+          const tx = window.pdfjsLib.Util.transform(viewport.transform, item.transform);
+          const fontHeight = Math.max(Math.hypot(tx[2], tx[3]), item.height * viewport.scale || 10);
+          const width = Math.max((item.width || 0) * viewport.scale, 6);
+          const left = tx[4];
+          const top = tx[5] - fontHeight * 0.85;
+          const right = left + width;
+          const bottom = top + fontHeight * 1.15;
+          const leftPct = (left / viewport.width) * 100;
+          const topPct = (top / viewport.height) * 100;
+          const rightPct = (right / viewport.width) * 100;
+          const bottomPct = (bottom / viewport.height) * 100;
+          res.push({
+            str: item.str,
+            leftPct,
+            topPct,
+            rightPct,
+            bottomPct,
+            centerXPct: (leftPct + rightPct) / 2,
+            centerYPct: (topPct + bottomPct) / 2
+          });
+        }
+        return res;
+      };
+
+      const extractTextInsideBox = (normTextItems, box) => {
+        if (!Array.isArray(normTextItems) || !normTextItems.length) return '';
+        const bLeft = box.left;
+        const bRight = box.left + box.width;
+        const bTop = box.top;
+        const bBottom = box.top + box.height;
+
+        const hits = [];
+        for (const item of normTextItems) {
+          const overlapsX = item.rightPct >= bLeft - 0.3 && item.leftPct <= bRight + 0.3;
+          const overlapsY = item.bottomPct >= bTop - 0.3 && item.topPct <= bBottom + 0.3;
+          if (!overlapsX || !overlapsY) continue;
+
+          // Eğer tek parça büyük bir satır kutucuğunun yalnızca bir kısmını seçtiysek karakterleri kırp
+          if (item.str.length > 4 && (item.leftPct < bLeft - 0.5 || item.rightPct > bRight + 0.5)) {
+            const itemW = Math.max(0.1, item.rightPct - item.leftPct);
+            const startRatio = Math.max(0, Math.min(1, (bLeft - item.leftPct) / itemW));
+            const endRatio = Math.max(0, Math.min(1, (bRight - item.leftPct) / itemW));
+            const startChar = Math.max(0, Math.floor(startRatio * item.str.length));
+            const endChar = Math.min(item.str.length, Math.ceil(endRatio * item.str.length));
+            const sliced = item.str.slice(startChar, endChar).trim();
+            if (sliced) {
+              hits.push({ ...item, str: sliced });
+            }
+          } else {
+            hits.push(item);
+          }
+        }
+        if (!hits.length) return '';
+        hits.sort((a, b) => (Math.abs(a.centerYPct - b.centerYPct) < 1.1 ? a.leftPct - b.leftPct : a.centerYPct - b.centerYPct));
+        const lines = [];
+        for (const h of hits) {
+          const last = lines[lines.length - 1];
+          if (last && Math.abs(last.centerYPct - h.centerYPct) < 1.1) {
+            last.parts.push(h.str);
+          } else {
+            lines.push({ centerYPct: h.centerYPct, parts: [h.str] });
+          }
+        }
+        return lines.map(l => l.parts.join(' ').replace(/\s+/g, ' ').trim()).filter(Boolean).join(' ');
+      };
+
+      const cropCanvasRegionBase64 = (pageNum, box) => {
+        try {
+          const srcCanvas = canvasRefs.current[pageNum];
+          if (!srcCanvas || !srcCanvas.width || !srcCanvas.height) return '';
+          const sx = Math.max(0, Math.floor((box.left / 100) * srcCanvas.width));
+          const sy = Math.max(0, Math.floor((box.top / 100) * srcCanvas.height));
+          const sw = Math.max(12, Math.min(srcCanvas.width - sx, Math.ceil((box.width / 100) * srcCanvas.width)));
+          const sh = Math.max(12, Math.min(srcCanvas.height - sy, Math.ceil((box.height / 100) * srcCanvas.height)));
+          const off = document.createElement('canvas');
+          off.width = sw;
+          off.height = sh;
+          const ctx = off.getContext('2d');
+          if (!ctx) return '';
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, sw, sh);
+          ctx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+          return off.toDataURL('image/png').split(',')[1] || '';
+        } catch (err) {
+          return '';
+        }
+      };
+
+      const computedPages = useMemo(() => {
+        return pageItems.map(pg => ({
+          ...pg,
+          highlights: computeHighlightsForPage(pg.pageNum, pg.textContent, pg.viewport, aiResult)
+        }));
+      }, [pageItems, aiResult, computeHighlightsForPage]);
+
+      useEffect(() => {
+        let cancelled = false;
+        let pdfDoc = null;
+
+        const loadAndRender = async () => {
+          if (!fileBuffer || !window.pdfjsLib) {
+            if (!window.pdfjsLib) setViewMode('iframe');
+            return;
+          }
+          setIsRendering(true);
+          setRenderError('');
+          try {
+            const loadingTask = window.pdfjsLib.getDocument({ data: fileBuffer.slice(0) });
+            pdfDoc = await loadingTask.promise;
+            if (cancelled) return;
+
+            setNumPages(pdfDoc.numPages);
+            const pagesMeta = [];
+            for (let p = 1; p <= pdfDoc.numPages; p++) {
+              const page = await pdfDoc.getPage(p);
+              const viewport = page.getViewport({ scale: zoom });
+              let textContent = null;
+              try {
+                textContent = await page.getTextContent();
+              } catch (e) {}
+              pagesMeta.push({
+                pageNum: p,
+                width: viewport.width,
+                height: viewport.height,
+                viewport,
+                textContent,
+                normTextItems: buildNormTextItems(textContent, viewport)
+              });
+            }
+            if (cancelled) return;
+            setPageItems(pagesMeta);
+
+            requestAnimationFrame(async () => {
+              if (cancelled || !pdfDoc) return;
+              const dpr = Math.min(window.devicePixelRatio || 1, 2);
+              for (let p = 1; p <= pdfDoc.numPages; p++) {
+                if (cancelled) break;
+                const page = await pdfDoc.getPage(p);
+                const mainCanvas = canvasRefs.current[p];
+                if (mainCanvas) {
+                  const viewport = page.getViewport({ scale: zoom });
+                  mainCanvas.width = Math.floor(viewport.width * dpr);
+                  mainCanvas.height = Math.floor(viewport.height * dpr);
+                  mainCanvas.style.width = `${viewport.width}px`;
+                  mainCanvas.style.height = `${viewport.height}px`;
+                  const ctx = mainCanvas.getContext('2d');
+                  if (ctx) {
+                    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+                    await page.render({ canvasContext: ctx, viewport }).promise;
+                  }
+                }
+                const thumbCanvas = thumbRefs.current[p];
+                if (thumbCanvas) {
+                  const thumbVp = page.getViewport({ scale: 0.22 });
+                  thumbCanvas.width = Math.floor(thumbVp.width);
+                  thumbCanvas.height = Math.floor(thumbVp.height);
+                  const tCtx = thumbCanvas.getContext('2d');
+                  if (tCtx) {
+                    await page.render({ canvasContext: tCtx, viewport: thumbVp }).promise;
+                  }
+                }
+              }
+            });
+          } catch (err) {
+            console.error("PDF.js render hatası:", err);
+            if (!cancelled) {
+              setRenderError(err.message || 'PDF ön izleme yüklenemedi.');
+            }
+          } finally {
+            if (!cancelled) setIsRendering(false);
+          }
+        };
+
+        loadAndRender();
+        return () => {
+          cancelled = true;
+          if (pdfDoc && typeof pdfDoc.destroy === 'function') {
+            try { pdfDoc.destroy(); } catch (e) {}
+          }
+        };
+      }, [fileBuffer, zoom]);
+
+      const scrollToPage = (pNum) => {
+        setCurrentPage(pNum);
+        const el = pageRefs.current[pNum];
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      };
+
+      const getRelativePct = (clientX, clientY, pageNum) => {
+        const el = pageRefs.current[pageNum];
+        if (!el) return { x: 0, y: 0 };
+        const rect = el.getBoundingClientRect();
+        const x = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
+        const y = Math.max(0, Math.min(100, ((clientY - rect.top) / rect.height) * 100));
+        return { x, y };
+      };
+
+      const handlePagePointerDown = (e, pageNum) => {
+        if (!selectionMode || e.button !== 0) return;
+        e.preventDefault();
+        if (e.currentTarget.setPointerCapture) {
+          try { e.currentTarget.setPointerCapture(e.pointerId); } catch (err) {}
+        }
+        const pt = getRelativePct(e.clientX, e.clientY, pageNum);
+        dragStartRef.current = { pageNum, x: pt.x, y: pt.y };
+        setDragBox({ pageNum, left: pt.x, top: pt.y, width: 0, height: 0 });
+      };
+
+      const handlePagePointerMove = (e, pageNum) => {
+        const start = dragStartRef.current;
+        if (!start || start.pageNum !== pageNum) return;
+        const pt = getRelativePct(e.clientX, e.clientY, pageNum);
+        const left = Math.min(start.x, pt.x);
+        const top = Math.min(start.y, pt.y);
+        const width = Math.abs(pt.x - start.x);
+        const height = Math.abs(pt.y - start.y);
+        setDragBox({ pageNum, left, top, width, height });
+      };
+
+      const finishSelectionDrag = (e, pageNum) => {
+        const start = dragStartRef.current;
+        if (!start || start.pageNum !== pageNum) return;
+        dragStartRef.current = null;
+        const pt = getRelativePct(e.clientX, e.clientY, pageNum);
+        const left = Math.min(start.x, pt.x);
+        const top = Math.min(start.y, pt.y);
+        const width = Math.abs(pt.x - start.x);
+        const height = Math.abs(pt.y - start.y);
+        setDragBox(null);
+
+        if (width < 0.8 || height < 0.8) return;
+        const box = { top, left, width, height };
+        const pg = pageItems.find(p => p.pageNum === pageNum);
+        const rawText = pg ? extractTextInsideBox(pg.normTextItems, box) : '';
+        const imageBase64 = cropCanvasRegionBase64(pageNum, box);
+        if (onSelectionCaptured) {
+          onSelectionCaptured({
+            fieldType: selectionMode,
+            pageNum,
+            box,
+            rawText,
+            imageBase64
+          });
+        }
+      };
+
+      const selectionModeLabels = {
+        ebys: 'EBYS No Alanı Seçiliyor (Fareyle Kutu Çizin)',
+        date: 'Tarih Alanı Seçiliyor (Fareyle Kutu Çizin)',
+        body: 'Özet Metin Alanı Seçiliyor (Fareyle Kutu Çizin)'
+      };
+
+      return (
+        <div className="flex-1 min-h-0 flex flex-col bg-[#525659] overflow-hidden">
+          {/* Tarayıcı PDF Araç Çubuğu */}
+          <div className="min-h-11 bg-[#323639] text-gray-200 px-3 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 border-b border-black/40 shrink-0 select-none">
+            <div className="flex items-center gap-2 sm:gap-3">
+              <button
+                type="button"
+                onClick={() => setShowSidebar(s => !s)}
+                className={`p-1.5 rounded hover:bg-white/10 transition-colors ${showSidebar ? 'bg-white/15 text-white' : 'text-gray-300'}`}
+                title="Küçük Resimleri Aç/Kapat"
+              >
+                <Icons.LayoutList className="w-4 h-4" />
+              </button>
+              <span className="text-xs font-bold tracking-wide text-gray-200 whitespace-nowrap">
+                {numPages > 0 ? `${currentPage} / ${numPages}` : 'Yükleniyor...'}
+              </span>
+              <div className="h-4 w-px bg-gray-600 hidden md:block"></div>
+              <div className="hidden lg:flex items-center gap-1.5 text-[11px] font-bold text-yellow-300">
+                <span className="inline-block w-2.5 h-2.5 rounded-sm bg-yellow-400/80 border border-yellow-300"></span>
+                <span>Sarı Alanları Düzeltmek İçin Seçin:</span>
+              </div>
+            </div>
+
+            {/* Serbest Alan Seçim Araçları */}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => onChangeSelectionMode && onChangeSelectionMode(selectionMode === 'ebys' ? null : 'ebys')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-black uppercase tracking-wide border transition-all cursor-pointer ${selectionMode === 'ebys' ? 'bg-blue-500 text-white border-blue-300 ring-2 ring-blue-300/60 shadow' : 'bg-[#202124] text-yellow-300 border-yellow-400/50 hover:bg-yellow-400/20'}`}
+                title="PDF üzerinden fare ile sürükleyerek EBYS No seçin"
+              >
+                EBYS No Seç
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeSelectionMode && onChangeSelectionMode(selectionMode === 'date' ? null : 'date')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-black uppercase tracking-wide border transition-all cursor-pointer ${selectionMode === 'date' ? 'bg-blue-500 text-white border-blue-300 ring-2 ring-blue-300/60 shadow' : 'bg-[#202124] text-yellow-300 border-yellow-400/50 hover:bg-yellow-400/20'}`}
+                title="PDF üzerinden fare ile sürükleyerek Tarih seçin"
+              >
+                Tarih Seç
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeSelectionMode && onChangeSelectionMode(selectionMode === 'body' ? null : 'body')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-black uppercase tracking-wide border transition-all cursor-pointer ${selectionMode === 'body' ? 'bg-blue-500 text-white border-blue-300 ring-2 ring-blue-300/60 shadow' : 'bg-[#202124] text-yellow-300 border-yellow-400/50 hover:bg-yellow-400/20'}`}
+                title="PDF üzerinden fare ile sürükleyerek Özetlenecek Metni seçin"
+              >
+                Metin Seç
+              </button>
+              {selectionMode && (
+                <button
+                  type="button"
+                  onClick={() => onChangeSelectionMode && onChangeSelectionMode(null)}
+                  className="px-2 py-1 rounded-md text-[11px] font-black uppercase bg-red-600/80 hover:bg-red-600 text-white cursor-pointer"
+                >
+                  İptal
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 bg-[#202124] px-2 py-1 rounded-md border border-white/10">
+              <button
+                type="button"
+                onClick={() => setZoom(z => Math.max(0.5, Number((z - 0.15).toFixed(2))))}
+                className="px-2 py-0.5 text-sm font-black hover:bg-white/10 rounded text-gray-200"
+                title="Uzaklaştır"
+              >−</button>
+              <span className="text-xs font-mono font-bold text-white min-w-[44px] text-center">{Math.round(zoom * 100)}%</span>
+              <button
+                type="button"
+                onClick={() => setZoom(z => Math.min(2.5, Number((z + 0.15).toFixed(2))))}
+                className="px-2 py-0.5 text-sm font-black hover:bg-white/10 rounded text-gray-200"
+                title="Yakınlaştır"
+              >+</button>
+              <button
+                type="button"
+                onClick={() => setZoom(1.15)}
+                className="px-2 py-0.5 text-[10px] font-bold uppercase hover:bg-white/10 rounded text-gray-300 hidden sm:inline-block"
+                title="Varsayılan Boyut"
+              >Sığdır</button>
+            </div>
+          </div>
+
+          {selectionMode && (
+            <div className="bg-blue-600 text-white px-4 py-1.5 text-xs font-black tracking-wide flex items-center justify-center gap-2 shrink-0 shadow">
+              <span>{selectionModeLabels[selectionMode]}</span>
+            </div>
+          )}
+
+          {/* PDF Gövde Alanı */}
+          {viewMode === 'iframe' && fileUrl ? (
+            <div className="flex-1 min-h-0 relative bg-[#525659]">
+              <iframe src={fileUrl} className="w-full h-full border-none bg-white" title={fileName || 'PDF Ön İzleme'} />
+            </div>
+          ) : (
+            <div className="flex-1 min-h-0 flex overflow-hidden">
+              {showSidebar && (
+                <div className="w-32 sm:w-40 bg-[#323639] border-r border-black/40 overflow-y-auto p-3 hidden sm:flex flex-col items-center gap-4 shrink-0">
+                  {computedPages.map(pg => (
+                    <button
+                      key={pg.pageNum}
+                      type="button"
+                      onClick={() => scrollToPage(pg.pageNum)}
+                      className={`group flex flex-col items-center gap-1.5 p-1.5 rounded transition-all ${currentPage === pg.pageNum ? 'ring-2 ring-blue-400 bg-white/10' : 'hover:bg-white/5'}`}
+                    >
+                      <div className="bg-white shadow-md relative overflow-hidden">
+                        <canvas ref={el => { thumbRefs.current[pg.pageNum] = el; }} className="block max-w-full h-auto" />
+                        {pg.highlights.map((box, idx) => (
+                          <div
+                            key={idx}
+                            style={{
+                              position: 'absolute',
+                              top: `${box.top}%`,
+                              left: `${box.left}%`,
+                              width: `${box.width}%`,
+                              height: `${box.height}%`,
+                              backgroundColor: 'rgba(250, 204, 21, 0.5)'
+                            }}
+                          />
+                        ))}
+                      </div>
+                      <span className="text-[11px] font-bold text-gray-300">{pg.pageNum}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div
+                ref={mainScrollRef}
+                className="flex-1 min-h-0 overflow-auto p-4 sm:p-6 flex flex-col items-center gap-6"
+              >
+                {isRendering && pageItems.length === 0 && (
+                  <div className="my-auto flex flex-col items-center gap-3 text-white">
+                    <Icons.Refresh className="w-8 h-8 animate-spin text-yellow-400" />
+                    <span className="text-xs font-black uppercase tracking-wider">PDF Sayfaları Hazırlanıyor...</span>
+                  </div>
+                )}
+
+                {renderError && fileUrl && (
+                  <iframe src={fileUrl} className="w-full h-full min-h-[500px] border-none bg-white rounded" title="PDF Ön İzleme" />
+                )}
+
+                {computedPages.map(pg => (
+                  <div
+                    key={pg.pageNum}
+                    ref={el => { pageRefs.current[pg.pageNum] = el; }}
+                    onPointerDown={(e) => handlePagePointerDown(e, pg.pageNum)}
+                    onPointerMove={(e) => handlePagePointerMove(e, pg.pageNum)}
+                    onPointerUp={(e) => finishSelectionDrag(e, pg.pageNum)}
+                    onPointerCancel={() => { dragStartRef.current = null; setDragBox(null); }}
+                    className={`relative bg-white shadow-[0_8px_30px_rgba(0,0,0,0.45)] shrink-0 ${selectionMode ? 'cursor-crosshair select-none touch-none' : ''}`}
+                    style={{ width: `${pg.width}px`, height: `${pg.height}px` }}
+                  >
+                    <canvas
+                      ref={el => { canvasRefs.current[pg.pageNum] = el; }}
+                      className="block"
+                    />
+                    <div className="absolute inset-0 pointer-events-none">
+                      {pg.highlights.map((box, idx) => (
+                        <div
+                          key={idx}
+                          style={{
+                            position: 'absolute',
+                            top: `${box.top}%`,
+                            left: `${box.left}%`,
+                            width: `${box.width}%`,
+                            height: `${box.height}%`,
+                            backgroundColor: 'rgba(250, 204, 21, 0.38)',
+                            border: '1.5px solid rgba(217, 119, 6, 0.85)',
+                            borderRadius: '3px',
+                            boxShadow: '0 0 0 1px rgba(250, 204, 21, 0.35)'
+                          }}
+                        >
+                          {box.label && (
+                            <span
+                              style={{
+                                position: 'absolute',
+                                ...(box.labelPos === 'right'
+                                  ? { top: '50%', transform: 'translateY(-50%)', left: 'calc(100% + 8px)' }
+                                  : { top: '-18px', left: '0' }),
+                                backgroundColor: '#facc15',
+                                color: '#111827',
+                                fontSize: '9px',
+                                fontWeight: 900,
+                                padding: '1px 5px',
+                                borderRadius: '3px',
+                                whiteSpace: 'nowrap',
+                                boxShadow: '0 1px 2px rgba(0,0,0,0.25)',
+                                zIndex: 2
+                              }}
+                            >
+                              {box.label}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+
+                      {pendingSelection && pendingSelection.pageNum === pg.pageNum && pendingSelection.box && (
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: `${pendingSelection.box.top}%`,
+                            left: `${pendingSelection.box.left}%`,
+                            width: `${pendingSelection.box.width}%`,
+                            height: `${pendingSelection.box.height}%`,
+                            backgroundColor: 'rgba(59, 130, 246, 0.22)',
+                            border: '2px dashed #2563eb',
+                            borderRadius: '3px'
+                          }}
+                        >
+                          <span
+                            style={{
+                              position: 'absolute',
+                              top: '-19px',
+                              left: '0',
+                              backgroundColor: '#2563eb',
+                              color: '#ffffff',
+                              fontSize: '9px',
+                              fontWeight: 900,
+                              padding: '1px 6px',
+                              borderRadius: '3px',
+                              whiteSpace: 'nowrap'
+                            }}
+                          >
+                            SEÇİLEN ALAN
+                          </span>
+                        </div>
+                      )}
+
+                      {dragBox && dragBox.pageNum === pg.pageNum && dragBox.width > 0.2 && dragBox.height > 0.2 && (
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: `${dragBox.top}%`,
+                            left: `${dragBox.left}%`,
+                            width: `${dragBox.width}%`,
+                            height: `${dragBox.height}%`,
+                            backgroundColor: 'rgba(59, 130, 246, 0.25)',
+                            border: '2px dashed #1d4ed8',
+                            borderRadius: '3px'
+                          }}
+                        />
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    };
+
     // --- DemandModal (Yeni/Düzenle) ---
     const DemandModal = ({ isOpen, onClose, onSave, demandToEdit, draftToImport, storedAssignedNames = [] }) => {
       const [formData, setFormData] = useState({ title: '', description: '', assignedToUnits: [], assignedUnitToAdd: '', type: DemandType.MALZEME, requestingUnits: [], unitToAdd: '', priority: DemandPriority.ORTA, status: DemandStatus.ISLEMDE, ebysNumber: '', ebysDate: '', addAssignedToList: false });
@@ -2787,12 +3882,26 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
       const [showSignedDocGuide, setShowSignedDocGuide] = useState(false);
       const [submitError, setSubmitError] = useState('');
       const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
+      const [aiPreviewData, setAiPreviewData] = useState(null);
+      const [isAiPreviewOpen, setIsAiPreviewOpen] = useState(false);
+      const [isPdfAnalyzing, setIsPdfAnalyzing] = useState(false);
+      const [pdfAnalyzeProgress, setPdfAnalyzeProgress] = useState(0);
+      const [pdfAnalyzeError, setPdfAnalyzeError] = useState('');
+      const [pdfSelectionMode, setPdfSelectionMode] = useState(null); // null | 'ebys' | 'date' | 'body'
+      const [pendingRegionSelection, setPendingRegionSelection] = useState(null);
+      const [regionTransferNotice, setRegionTransferNotice] = useState('');
+      const [pdfTransferSuccessNotice, setPdfTransferSuccessNotice] = useState('');
+      const pendingRegionDirtyRef = useRef(false);
+      const pdfUploadInputRef = useRef(null);
       const prevIsOpenRef = useRef(false);
 
       useEffect(() => {
         const justOpened = isOpen && !prevIsOpenRef.current;
         prevIsOpenRef.current = isOpen;
-        if (!isOpen) return;
+        if (!isOpen) {
+          setIsAiPreviewOpen(false);
+          return;
+        }
         if (!justOpened && !demandToEdit && !draftToImport) return;
         if (demandToEdit) {
           let dateStr = '';
@@ -2802,7 +3911,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
           
           setFormData({ 
               title: demandToEdit.title, 
-              description: demandToEdit.description, 
+              description: demandToEdit.description || '', 
               assignedToUnits: demandToEdit.assignedTo ? demandToEdit.assignedTo.split(',').map(s => s.trim()).filter(s => s) : [],
               assignedUnitToAdd: '',
               type: demandToEdit.type, 
@@ -2897,7 +4006,461 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
         setShowSignedDocGuide(false);
         setSubmitError('');
         setConfirmSaveOpen(false);
+        setAiPreviewData(null);
+        setIsAiPreviewOpen(false);
+        setIsPdfAnalyzing(false);
+        setPdfAnalyzeProgress(0);
+        setPdfAnalyzeError('');
+        setPdfSelectionMode(null);
+        setPendingRegionSelection(null);
+        setRegionTransferNotice('');
+        setPdfTransferSuccessNotice('');
       }, [demandToEdit, draftToImport, isOpen]);
+
+      const arrayBufferToBase64 = (buffer) => {
+        const bytes = new Uint8Array(buffer);
+        const chunkSize = 0x8000;
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          const chunk = bytes.subarray(i, i + chunkSize);
+          binary += String.fromCharCode.apply(null, chunk);
+        }
+        return btoa(binary);
+      };
+
+      const escapeHtmlText = (str) => {
+        return String(str || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+      };
+
+      const mergeAiSummaryIntoDescription = (existingDesc, summaryText) => {
+        const cleanSummary = String(summaryText || '').trim();
+        if (!cleanSummary) return existingDesc || '';
+        const safeText = escapeHtmlText(cleanSummary.toLocaleUpperCase('tr-TR'));
+        const formattedSummaryHtml = `<div data-ai-pdf-summary="true">${safeText}</div>`;
+        const current = String(existingDesc || '').trim();
+        if (!current) return formattedSummaryHtml;
+
+        // Eğer daha önce aynı formda PDF özeti eklenmişse sadece o bloğu güncelle, mevcut metni asla silme
+        const temp = document.createElement('div');
+        temp.innerHTML = current;
+        const existingAiNode = temp.querySelector('[data-ai-pdf-summary="true"]');
+        if (existingAiNode) {
+          existingAiNode.innerHTML = safeText;
+          return temp.innerHTML;
+        }
+        return `${current}<div><br/></div>${formattedSummaryHtml}`;
+      };
+
+      const extractPdfDetailsLocally = async (buffer) => {
+        if (!window.pdfjsLib) return { extractedText: '', ebysNumber: '', ebysDate: '', ebysDateIso: '', subject: '' };
+        let pdfDoc = null;
+        try {
+          pdfDoc = await window.pdfjsLib.getDocument({ data: buffer.slice(0) }).promise;
+          const allLinesText = [];
+          let foundEbys = '';
+          let foundDateDisplay = '';
+          let foundDateIso = '';
+          let foundSubject = '';
+
+          for (let p = 1; p <= pdfDoc.numPages; p++) {
+            const page = await pdfDoc.getPage(p);
+            const viewport = page.getViewport({ scale: 1.0 });
+            const textContent = await page.getTextContent();
+            const items = Array.isArray(textContent?.items) ? textContent.items : [];
+            const positioned = [];
+            for (const item of items) {
+              if (!item.str || !item.str.trim()) continue;
+              const tx = window.pdfjsLib.Util.transform(viewport.transform, item.transform);
+              const left = tx[4];
+              const top = tx[5];
+              positioned.push({ str: item.str, left, top });
+            }
+            positioned.sort((a, b) => (Math.abs(a.top - b.top) < 6 ? a.left - b.left : a.top - b.top));
+            const lines = [];
+            for (const pt of positioned) {
+              const last = lines[lines.length - 1];
+              if (last && Math.abs(last.top - pt.top) <= 6) {
+                last.parts.push(pt);
+                last.text = last.parts.map(x => x.str).join(' ').replace(/\s+/g, ' ').trim();
+              } else {
+                lines.push({ top: pt.top, left: pt.left, parts: [pt], text: pt.str.trim() });
+              }
+            }
+            for (let idx = 0; idx < lines.length; idx++) {
+              const line = lines[idx];
+              allLinesText.push(line.text);
+              if (p === 1) {
+                const topPct = (line.top / viewport.height) * 100;
+                if (!foundEbys && topPct < 42 && (/^say[ıi]\b/i.test(line.text) || /E-\d{4,}/i.test(line.text))) {
+                  const leftText = line.parts
+                    .filter(pt => (pt.left / viewport.width) < 0.65)
+                    .map(pt => pt.str)
+                    .join(' ');
+                  const ebysExtracted = extractLast8EbysDigits(leftText) || extractLast8EbysDigits(line.text);
+                  if (ebysExtracted) foundEbys = ebysExtracted;
+
+                  const rightText = line.parts
+                    .filter(pt => (pt.left / viewport.width) >= 0.58)
+                    .map(pt => pt.str)
+                    .join(' ');
+                  const dm = rightText.match(/(\d{1,2}[./-]\d{1,2}[./-]\d{4})/) || line.text.match(/(\d{1,2}[./-]\d{1,2}[./-]\d{4})/);
+                  if (dm) {
+                    const parsedD = parsePdfDateStrict(dm[1]);
+                    if (parsedD.iso) {
+                      foundDateIso = parsedD.iso;
+                      foundDateDisplay = parsedD.display;
+                    }
+                  }
+                }
+
+                if (!foundSubject && topPct < 48 && /^konu\s*:/i.test(line.text)) {
+                  const colonPos = line.text.indexOf(':');
+                  const subjParts = [colonPos !== -1 ? line.text.slice(colonPos + 1).trim() : ''];
+                  let prevTop = line.top;
+                  const konuLeft = line.left;
+                  for (let k = idx + 1; k < Math.min(lines.length, idx + 4); k++) {
+                    const nextLine = lines[k];
+                    const nextTopPct = (nextLine.top / viewport.height) * 100;
+                    const dy = nextLine.top - prevTop;
+                    const nextLower = nextLine.text.toLocaleLowerCase('tr-TR');
+                    const isStopLine =
+                      dy > 22 ||
+                      nextTopPct > 48 ||
+                      /^(ilgi|sayın|ek\s*:|dağıtım)/i.test(nextLine.text) ||
+                      /(başkanlığına|müdürlüğüne|makamına|valiliğine|bakanlığına|komutanlığına)\s*$/i.test(nextLine.text) ||
+                      (nextLine.text === nextLine.text.toLocaleUpperCase('tr-TR') && nextLine.text.length > 8 && nextLine.left > viewport.width * 0.25) ||
+                      nextLine.left < konuLeft + 15;
+                    if (isStopLine) break;
+                    if (nextLower.trim()) {
+                      subjParts.push(nextLine.text.trim());
+                      prevTop = nextLine.top;
+                    }
+                  }
+                  foundSubject = subjParts.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+                }
+              }
+            }
+          }
+
+          const extractedText = allLinesText.join('\n').trim();
+          let page1ImageBase64 = '';
+          if (extractedText.length < 120 && pdfDoc.numPages >= 1) {
+            try {
+              const p1 = await pdfDoc.getPage(1);
+              const vp = p1.getViewport({ scale: 1.35 });
+              const c = document.createElement('canvas');
+              c.width = Math.floor(vp.width);
+              c.height = Math.floor(vp.height);
+              const ctx = c.getContext('2d');
+              if (ctx) {
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, c.width, c.height);
+                await p1.render({ canvasContext: ctx, viewport: vp }).promise;
+                page1ImageBase64 = c.toDataURL('image/jpeg', 0.82).split(',')[1] || '';
+              }
+            } catch (imgErr) {
+              console.warn('Sayfa 1 görsel dönüştürme uyarısı:', imgErr);
+            }
+          }
+
+          return {
+            extractedText,
+            ebysNumber: foundEbys,
+            ebysDate: foundDateDisplay,
+            ebysDateIso: foundDateIso,
+            subject: foundSubject,
+            page1ImageBase64
+          };
+        } catch (err) {
+          console.warn('Yerel PDF metin okuma uyarısı:', err);
+          return { extractedText: '', ebysNumber: '', ebysDate: '', ebysDateIso: '', subject: '', page1ImageBase64: '' };
+        } finally {
+          if (pdfDoc && typeof pdfDoc.destroy === 'function') {
+            try { pdfDoc.destroy(); } catch (e) {}
+          }
+        }
+      };
+
+      const handlePdfUpload = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        if (pdfUploadInputRef.current) pdfUploadInputRef.current.value = '';
+
+        setIsPdfAnalyzing(true);
+        setPdfAnalyzeProgress(8);
+        setPdfAnalyzeError('');
+        setPdfSelectionMode(null);
+        setPendingRegionSelection(null);
+        setRegionTransferNotice('');
+
+        let fileUrl = '';
+        let progressTimer = null;
+        let abortTimer = null;
+        try {
+          const buffer = await file.arrayBuffer();
+          setPdfAnalyzeProgress(22);
+          fileUrl = URL.createObjectURL(file);
+
+          const localInfo = await extractPdfDetailsLocally(buffer);
+          setPdfAnalyzeProgress(38);
+
+          const hasRichDigitalText = Boolean(localInfo.extractedText && localInfo.extractedText.trim().length >= 120);
+          const useScannedJpeg = !hasRichDigitalText && Boolean(localInfo.page1ImageBase64);
+          const base64Data = hasRichDigitalText ? '' : (useScannedJpeg ? localInfo.page1ImageBase64 : arrayBufferToBase64(buffer));
+          const payloadMime = useScannedJpeg ? 'image/jpeg' : (file.type || 'application/pdf');
+
+          const canUseServerApi = typeof window !== 'undefined' && window.location && window.location.protocol !== 'file:';
+          let data = null;
+
+          if (canUseServerApi) {
+            progressTimer = setInterval(() => {
+              setPdfAnalyzeProgress(prev => {
+                if (prev >= 94) return 94;
+                const step = Math.max(1, Math.round((95 - prev) * 0.16));
+                return Math.min(94, prev + step);
+              });
+            }, 160);
+
+            const controller = new AbortController();
+            abortTimer = setTimeout(() => controller.abort(), 16500);
+
+            try {
+              const response = await fetch('/api/analyze-pdf', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
+                body: JSON.stringify({
+                  base64Data,
+                  mimeType: payloadMime,
+                  fileName: file.name,
+                  extractedText: localInfo.extractedText,
+                  summaryOnly: Boolean(hasRichDigitalText && localInfo.ebysNumber && localInfo.ebysDateIso && localInfo.subject)
+                })
+              });
+
+              const json = await response.json().catch(() => null);
+              if (response.ok && json && typeof json === 'object') {
+                data = json;
+              } else if (!hasRichDigitalText && !localInfo.ebysNumber && !localInfo.ebysDate && !localInfo.subject) {
+                throw new Error((json && json.error) || `Sunucu hatası (${response.status})`);
+              }
+            } catch (apiErr) {
+              if (!hasRichDigitalText && !localInfo.ebysNumber && !localInfo.ebysDate && !localInfo.subject) {
+                throw apiErr;
+              }
+              console.warn('Sunucu PDF analizi kullanılamadı, yerel analiz devreye alınıyor:', apiErr);
+            }
+          }
+
+          if (!data) {
+            data = analyzePdfLocallyInBrowser(localInfo, file.name);
+          }
+
+          if (progressTimer) { clearInterval(progressTimer); progressTimer = null; }
+          if (abortTimer) { clearTimeout(abortTimer); abortTimer = null; }
+          setPdfAnalyzeProgress(100);
+
+          const serverEbys = extractLast8EbysDigits(data.ebysNumber);
+          const extractedEbys = localInfo.ebysNumber || serverEbys;
+
+          const parsedServerDate = parsePdfDateStrict(data.ebysDateIso || data.ebysDate);
+          const extractedDateIso = localInfo.ebysDateIso || String(data.ebysDateIso || '').trim() || parsedServerDate.iso;
+          const extractedDateDisplay = localInfo.ebysDate || parsedServerDate.display || String(data.ebysDate || '').trim() || (extractedDateIso ? extractedDateIso.split('-').reverse().join('.') : '');
+          const extractedSubject = (localInfo.subject || String(data.subject || '').replace(/^konu\s*:\s*/i, '').trim()).replace(/\s+/g, ' ').trim();
+          const extractedSummary = String(data.summary || '').trim() || buildLocalTurkishEbysSummary(localInfo.extractedText, extractedSubject);
+          const localQuotes = extractEbysBodySegmentsLocally(localInfo.extractedText).bodySentences.slice(0, 3);
+          const highlightedQuotes = Array.isArray(data.highlightedQuotes) && data.highlightedQuotes.length > 0 ? data.highlightedQuotes : localQuotes;
+
+          setFormData(prev => ({
+            ...prev,
+            title: extractedSubject ? extractedSubject.toLocaleUpperCase('tr-TR') : prev.title,
+            ebysNumber: extractedEbys || prev.ebysNumber,
+            ebysDate: extractedDateIso || prev.ebysDate,
+            description: extractedSummary ? mergeAiSummaryIntoDescription(prev.description, extractedSummary) : prev.description
+          }));
+
+          setAiPreviewData({
+            fileName: file.name,
+            fileUrl,
+            fileBuffer: buffer,
+            ebysNumber: extractedEbys || 'BULUNAMADI',
+            ebysDate: extractedDateDisplay || 'BELİRTİLMEMİŞ',
+            ebysDateIso: extractedDateIso || '',
+            subject: extractedSubject,
+            summary: extractedSummary || 'Belge özeti oluşturulamadı.',
+            highlightedQuotes,
+            regions: data.regions || {},
+            customBoxes: {}
+          });
+          setIsAiPreviewOpen(true);
+        } catch (err) {
+          console.error('PDF analiz hatası:', err);
+          const msg = err?.name === 'AbortError'
+            ? 'PDF okuma süresi 10 saniye sınırını aştı, lütfen tekrar deneyin.'
+            : (err?.message || 'PDF okunurken hata oluştu.');
+          setPdfAnalyzeError(msg);
+          if (fileUrl) {
+            setAiPreviewData(prev => prev && prev.fileName === file.name ? prev : null);
+          }
+        } finally {
+          if (progressTimer) clearInterval(progressTimer);
+          if (abortTimer) clearTimeout(abortTimer);
+          setIsPdfAnalyzing(false);
+          setPdfAnalyzeProgress(0);
+        }
+      };
+
+      const handlePdfSelectionCaptured = async ({ fieldType, pageNum, box, rawText, imageBase64 }) => {
+        pendingRegionDirtyRef.current = false;
+        let initialValue = rawText || '';
+        if (fieldType === 'ebys') {
+          const digits = extractLast8EbysDigits(rawText);
+          if (digits) initialValue = digits;
+        } else if (fieldType === 'date') {
+          const d = parsePdfDateStrict(rawText);
+          if (d.display) initialValue = d.display;
+        } else if (fieldType === 'body' && rawText) {
+          initialValue = rawText.replace(/\s+/g, ' ').trim();
+        }
+
+        const canUseServerApi = typeof window !== 'undefined' && window.location && window.location.protocol !== 'file:';
+        const shouldCallServer = canUseServerApi && (
+          !rawText ||
+          fieldType === 'body' ||
+          (fieldType === 'ebys' && extractLast8EbysDigits(rawText).length < 8) ||
+          (fieldType === 'date' && !parsePdfDateStrict(rawText).iso)
+        );
+
+        setPendingRegionSelection({
+          fieldType,
+          pageNum,
+          box,
+          rawText,
+          value: initialValue,
+          isLoading: shouldCallServer,
+          error: ''
+        });
+
+        if (!shouldCallServer) return;
+
+        try {
+          const resp = await fetch('/api/analyze-region', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fieldType,
+              rawRegionText: rawText,
+              base64Data: imageBase64,
+              mimeType: 'image/png'
+            })
+          });
+          const data = await resp.json().catch(() => null);
+          if (!resp.ok || !data) {
+            throw new Error((data && data.error) || 'Seçili alan okunamadı.');
+          }
+          setPendingRegionSelection(prev => {
+            if (!prev || prev.pageNum !== pageNum || prev.fieldType !== fieldType) return prev;
+            const resolved =
+              fieldType === 'ebys'
+                ? (extractLast8EbysDigits(data.ebysNumber || data.value) || prev.value)
+                : fieldType === 'date'
+                  ? (data.ebysDate || data.value || prev.value)
+                  : (data.summary || data.value || prev.value);
+            return {
+              ...prev,
+              value: pendingRegionDirtyRef.current ? prev.value : resolved,
+              isLoading: false,
+              error: ''
+            };
+          });
+        } catch (err) {
+          setPendingRegionSelection(prev => {
+            if (!prev) return prev;
+            const fallbackVal = String(prev.value || '').trim();
+            return {
+              ...prev,
+              isLoading: false,
+              error: fallbackVal ? '' : (err.message || 'Seçili alan okunamadı.')
+            };
+          });
+        }
+      };
+
+      const handleApplyPendingRegion = () => {
+        if (!pendingRegionSelection || !aiPreviewData) return;
+        const { fieldType, pageNum, box, value } = pendingRegionSelection;
+        const rawVal = String(value || '').trim();
+        if (!rawVal) return;
+
+        if (fieldType === 'ebys') {
+          const normalizedEbys = extractLast8EbysDigits(rawVal) || rawVal.toLocaleUpperCase('tr-TR');
+          setFormData(prev => ({ ...prev, ebysNumber: normalizedEbys }));
+          setAiPreviewData(prev => ({
+            ...prev,
+            ebysNumber: normalizedEbys,
+            customBoxes: { ...(prev?.customBoxes || {}), ebys: { pageNum, ...box } }
+          }));
+          setRegionTransferNotice(`EBYS No (${normalizedEbys}) forma aktarıldı.`);
+        } else if (fieldType === 'date') {
+          const parsedD = parsePdfDateStrict(rawVal);
+          const displayDate = parsedD.display || rawVal;
+          const isoDate = parsedD.iso;
+          if (isoDate) {
+            setFormData(prev => ({ ...prev, ebysDate: isoDate }));
+          }
+          setAiPreviewData(prev => ({
+            ...prev,
+            ebysDate: displayDate,
+            ebysDateIso: isoDate || prev?.ebysDateIso || '',
+            customBoxes: { ...(prev?.customBoxes || {}), date: { pageNum, ...box } }
+          }));
+          setRegionTransferNotice(`EBYS Tarihi (${displayDate}) forma aktarıldı.`);
+        } else {
+          setFormData(prev => ({
+            ...prev,
+            description: mergeAiSummaryIntoDescription(prev.description, rawVal)
+          }));
+          setAiPreviewData(prev => ({
+            ...prev,
+            summary: rawVal,
+            customBoxes: { ...(prev?.customBoxes || {}), body: { pageNum, ...box } }
+          }));
+          setRegionTransferNotice('Seçilen metin Açıklama kutusuna aktarıldı.');
+        }
+
+        setPendingRegionSelection(null);
+        setPdfSelectionMode(null);
+        setTimeout(() => setRegionTransferNotice(''), 4000);
+      };
+
+      const handleTransferPreviewToForm = () => {
+        if (!aiPreviewData) return;
+        const cleanEbys = aiPreviewData.ebysNumber && aiPreviewData.ebysNumber !== 'BULUNAMADI'
+          ? (extractLast8EbysDigits(aiPreviewData.ebysNumber) || String(aiPreviewData.ebysNumber).trim())
+          : '';
+        const parsedDate = parsePdfDateStrict(aiPreviewData.ebysDateIso || aiPreviewData.ebysDate);
+        const cleanDateIso = aiPreviewData.ebysDateIso || parsedDate.iso || '';
+        const cleanSubject = String(aiPreviewData.subject || '').replace(/^konu\s*:\s*/i, '').replace(/\s+/g, ' ').trim();
+        const cleanSummary = String(aiPreviewData.summary || '').trim();
+        const validSummary = cleanSummary && cleanSummary !== 'Belge özeti oluşturulamadı.' ? cleanSummary : '';
+
+        setFormData(prev => ({
+          ...prev,
+          title: cleanSubject ? cleanSubject.toLocaleUpperCase('tr-TR') : prev.title,
+          ebysNumber: cleanEbys || prev.ebysNumber,
+          ebysDate: cleanDateIso || prev.ebysDate,
+          description: validSummary ? mergeAiSummaryIntoDescription(prev.description, validSummary) : prev.description
+        }));
+
+        setPendingRegionSelection(null);
+        setPdfSelectionMode(null);
+        setIsAiPreviewOpen(false);
+        setPdfTransferSuccessNotice('PDF bilgileri (Talep Başlığı, EBYS No, Tarih ve Özet Açıklama) ilgili kutucuklara otomatik aktarıldı.');
+        setTimeout(() => setPdfTransferSuccessNotice(''), 5000);
+      };
       
       const handleTitleChange = (e) => {
         const start = e.target.selectionStart;
@@ -3307,10 +4870,54 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
       return (
         <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex justify-center items-center p-2 sm:p-4 backdrop-blur-sm pointer-events-auto" onWheel={e=>e.stopPropagation()}>
           <div className="bg-white rounded-lg shadow-xl w-full modal-container-wide p-4 sm:p-8 font-serif relative" onClick={(e) => e.stopPropagation()}>
-            <div className="flex justify-between items-center mb-4 sm:mb-6 border-b pb-3 sm:pb-4">
-                <h2 className="text-lg sm:text-2xl font-semibold text-gray-900 uppercase font-black tracking-wider">{showMaterialTable ? (materialTableMode === 'selection' ? 'LİSTE GÖRÜNTÜLEME SEÇENEKLERİ' : materialTableMode === 'online' ? 'ONLİNE GELEN MALZEME LİSTESİ' : 'OFFLINE ÇALIŞMA MODU') : (demandToEdit ? 'Düzenle' : (draftToImport ? 'Taslak Talepten Kayıt Oluştur' : 'Yeni Kayıt'))}</h2>
-                <button onClick={onClose} className="p-1.5 rounded-full hover:bg-gray-100 text-gray-400"><Icons.X className="w-6 h-6 text-gray-600"/></button>
+            <div className="flex justify-between items-center mb-4 sm:mb-6 border-b pb-3 sm:pb-4 gap-3">
+                <h2 className="text-lg sm:text-2xl font-semibold text-gray-900 uppercase font-black tracking-wider truncate">{showMaterialTable ? (materialTableMode === 'selection' ? 'LİSTE GÖRÜNTÜLEME SEÇENEKLERİ' : materialTableMode === 'online' ? 'ONLİNE GELEN MALZEME LİSTESİ' : 'OFFLINE ÇALIŞMA MODU') : (demandToEdit ? 'Düzenle' : (draftToImport ? 'Taslak Talepten Kayıt Oluştur' : 'Yeni Kayıt'))}</h2>
+                <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+                  <input type="file" ref={pdfUploadInputRef} onChange={handlePdfUpload} className="hidden" accept=".pdf,application/pdf" />
+                  {aiPreviewData && (
+                    <button
+                      type="button"
+                      onClick={() => setIsAiPreviewOpen(true)}
+                      className="px-3.5 py-2 bg-yellow-400 hover:bg-yellow-500 text-gray-900 rounded-xl font-black text-xs uppercase tracking-wider shadow-md flex items-center gap-1.5 transition-colors cursor-pointer border border-yellow-600/30"
+                      title="Yüklenen PDF'yi Sarı Vurgulu Ön İzlemede Kontrol Et"
+                    >
+                      <Icons.Eye className="w-4 h-4 shrink-0" />
+                      <span className="max-w-[160px] truncate">PDF Ön İzleme ({aiPreviewData.fileName})</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isPdfAnalyzing}
+                    onClick={() => pdfUploadInputRef.current?.click()}
+                    className={`relative overflow-hidden px-4 py-2 rounded-xl font-black text-xs uppercase tracking-wider shadow-md flex items-center gap-1.5 transition-colors ${isPdfAnalyzing ? 'bg-purple-300 text-white cursor-wait min-w-[190px] justify-center' : 'bg-purple-700 hover:bg-purple-800 text-white cursor-pointer'}`}
+                    title="PDF Yükle"
+                  >
+                    {isPdfAnalyzing && (
+                      <span
+                        className="absolute inset-y-0 left-0 bg-purple-700 transition-all duration-200 ease-out"
+                        style={{ width: `${pdfAnalyzeProgress}%` }}
+                      />
+                    )}
+                    <span className="relative z-10 flex items-center gap-1.5">
+                      {isPdfAnalyzing ? <Icons.Refresh className="w-4 h-4 shrink-0 animate-spin" /> : <Icons.CloudUp className="w-4 h-4 shrink-0" />}
+                      <span>{isPdfAnalyzing ? `PDF Okunuyor... %${pdfAnalyzeProgress}` : 'PDF Yükle'}</span>
+                    </span>
+                  </button>
+                  <button type="button" onClick={onClose} className="p-1.5 rounded-full hover:bg-gray-100 text-gray-400"><Icons.X className="w-6 h-6 text-gray-600"/></button>
+                </div>
             </div>
+            {pdfAnalyzeError && (
+              <div className="mb-4 bg-red-50 border border-red-300 text-red-700 px-4 py-2.5 rounded-xl text-xs font-black flex items-center justify-between gap-2">
+                <span>PDF Analiz Hatası: {pdfAnalyzeError}</span>
+                <button type="button" onClick={() => setPdfAnalyzeError('')} className="text-red-500 hover:text-red-700"><Icons.X className="w-4 h-4" /></button>
+              </div>
+            )}
+            {pdfTransferSuccessNotice && (
+              <div className="mb-4 bg-emerald-50 border border-emerald-300 text-emerald-800 px-4 py-2.5 rounded-xl text-xs font-black flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2"><Icons.CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" /> {pdfTransferSuccessNotice}</span>
+                <button type="button" onClick={() => setPdfTransferSuccessNotice('')} className="text-emerald-600 hover:text-emerald-800"><Icons.X className="w-4 h-4" /></button>
+              </div>
+            )}
             {showMaterialTable ? renderMaterialTableContent() : (
             <form onSubmit={handleSubmit} noValidate className="space-y-5 sm:space-y-6 max-h-[82vh] overflow-y-auto pr-1 sm:pr-2">
                 {draftToImport && !demandToEdit && (
@@ -3554,6 +5161,172 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
             </form>
             )}
           </div>
+          {isAiPreviewOpen && aiPreviewData && (
+            <div className="fixed inset-0 bg-black/80 z-[95] backdrop-blur-sm flex justify-center items-center p-1 sm:p-3" onClick={() => setIsAiPreviewOpen(false)}>
+              <div className="bg-white rounded-2xl shadow-2xl w-[96vw] max-w-[1440px] h-[94vh] flex flex-col overflow-hidden text-gray-900 border-2 border-yellow-400 font-sans" onClick={(e) => e.stopPropagation()}>
+                {/* Tarayıcı Üst Başlık Çubuğu */}
+                <div className="flex justify-between items-center px-4 py-2.5 bg-gray-900 text-white shrink-0 gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="w-3 h-3 rounded-full bg-red-500 shrink-0"></div>
+                    <div className="w-3 h-3 rounded-full bg-yellow-500 shrink-0"></div>
+                    <div className="w-3 h-3 rounded-full bg-green-500 shrink-0"></div>
+                    <span className="font-mono text-xs text-gray-300 ml-2 truncate">https://bulut.ogm.gov.tr/pdf-viewer/{aiPreviewData.fileName}</span>
+                  </div>
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    {regionTransferNotice && (
+                      <span className="bg-emerald-500 text-white px-2.5 py-1 rounded font-black text-[11px] tracking-wide shadow">
+                        {regionTransferNotice}
+                      </span>
+                    )}
+                    <span className="bg-yellow-400 text-gray-900 px-2.5 py-1 rounded font-black text-[11px] uppercase tracking-wider">Tarayıcı PDF Ön İzleme (Sarı Vurgulu)</span>
+                    <button
+                      type="button"
+                      onClick={() => setIsAiPreviewOpen(false)}
+                      className="p-1.5 text-gray-300 hover:text-white rounded-lg hover:bg-red-600/80 transition-colors cursor-pointer"
+                      title="Ön İzlemeyi Kapat"
+                    >
+                      <Icons.X className="w-6 h-6" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Büyük Tarayıcı PDF Ön İzleme Alanı (Okunan Alanlar Sarı Dolgulu + Seçim Aracı) */}
+                <PdfHighlighterViewer
+                  fileBuffer={aiPreviewData.fileBuffer}
+                  fileUrl={aiPreviewData.fileUrl}
+                  fileName={aiPreviewData.fileName}
+                  aiResult={aiPreviewData}
+                  selectionMode={pdfSelectionMode}
+                  onChangeSelectionMode={setPdfSelectionMode}
+                  pendingSelection={pendingRegionSelection}
+                  onSelectionCaptured={handlePdfSelectionCaptured}
+                />
+
+                {/* Seçilen Alanı Düzenleme ve Forma Aktarma Çubuğu */}
+                {pendingRegionSelection && (
+                  <div className="shrink-0 bg-blue-50 border-t-2 border-blue-500 px-4 sm:px-6 py-2.5 flex flex-col sm:flex-row sm:items-center gap-2.5 shadow-inner">
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="bg-blue-600 text-white px-2.5 py-1 rounded text-[10px] font-black uppercase tracking-wider">
+                        {pendingRegionSelection.fieldType === 'ebys'
+                          ? 'SEÇİLEN EBYS NO'
+                          : pendingRegionSelection.fieldType === 'date'
+                            ? 'SEÇİLEN TARİH'
+                            : 'SEÇİLEN METİN'}
+                      </span>
+                      {pendingRegionSelection.isLoading && (
+                        <span className="text-[11px] font-bold text-blue-700 flex items-center gap-1">
+                          <Icons.Refresh className="w-3.5 h-3.5 animate-spin" /> Okunuyor...
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      {pendingRegionSelection.fieldType === 'body' ? (
+                        <textarea
+                          rows={2}
+                          value={pendingRegionSelection.value}
+                          onChange={(e) => {
+                            pendingRegionDirtyRef.current = true;
+                            const val = e.target.value;
+                            setPendingRegionSelection(prev => prev ? { ...prev, value: val } : prev);
+                          }}
+                          placeholder="Seçilen alandaki metni düzenleyebilirsiniz..."
+                          className="w-full bg-white border border-blue-300 rounded-lg px-3 py-1.5 text-xs font-semibold text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      ) : (
+                        <input
+                          type="text"
+                          value={pendingRegionSelection.value}
+                          onChange={(e) => {
+                            pendingRegionDirtyRef.current = true;
+                            const val = e.target.value;
+                            setPendingRegionSelection(prev => prev ? { ...prev, value: val } : prev);
+                          }}
+                          placeholder={pendingRegionSelection.fieldType === 'ebys' ? 'Son 8 haneli EBYS No (ör: 21925876)' : 'GG.AA.YYYY (ör: 23.11.2026)'}
+                          className="w-full bg-white border border-blue-300 rounded-lg px-3 py-1.5 text-xs font-mono font-black text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      )}
+                      {pendingRegionSelection.error && (
+                        <div className="text-[10px] font-bold text-red-600 mt-0.5">{pendingRegionSelection.error}</div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 justify-end">
+                      <button
+                        type="button"
+                        onClick={() => setPendingRegionSelection(null)}
+                        className="px-3 py-1.5 bg-white border border-gray-300 hover:bg-gray-100 text-gray-700 rounded-lg text-xs font-black uppercase cursor-pointer"
+                      >
+                        Vazgeç
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!String(pendingRegionSelection.value || '').trim()}
+                        onClick={handleApplyPendingRegion}
+                        className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-400 text-white rounded-lg text-xs font-black uppercase tracking-wide shadow cursor-pointer"
+                      >
+                        Seçilen Alandan Aktar
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Alt Özet Alanı - Açıklamaya Kayıt Edilecek Önerilen Özet Metni ve Sağ Altta AKTAR Butonu */}
+                <div className="shrink-0 bg-amber-50 border-t-2 border-yellow-400 px-4 sm:px-6 py-3 flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-black text-amber-950 uppercase tracking-wider">
+                      Özet Metin (Açıklamaya Kayıt Edilecek Öneri)
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-black">
+                      {aiPreviewData.subject && (
+                        <span
+                          className="bg-yellow-200 border border-yellow-500 text-gray-900 px-2 py-0.5 rounded max-w-[300px] truncate"
+                          title={aiPreviewData.subject}
+                        >
+                          BAŞLIK: {aiPreviewData.subject}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setPdfSelectionMode(m => m === 'ebys' ? null : 'ebys')}
+                        className="bg-yellow-200 hover:bg-yellow-300 border border-yellow-500 text-gray-900 px-2 py-0.5 rounded font-mono cursor-pointer transition-colors"
+                        title="Hatalıysa PDF üzerinden EBYS No seçmek için tıklayın"
+                      >
+                        EBYS NO: {aiPreviewData.ebysNumber}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPdfSelectionMode(m => m === 'date' ? null : 'date')}
+                        className="bg-yellow-200 hover:bg-yellow-300 border border-yellow-500 text-gray-900 px-2 py-0.5 rounded font-mono cursor-pointer transition-colors"
+                        title="Hatalıysa PDF üzerinden Tarih seçmek için tıklayın"
+                      >
+                        TARİH: {aiPreviewData.ebysDate}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+                    <textarea
+                      rows={2}
+                      value={aiPreviewData.summary}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setAiPreviewData(prev => prev ? { ...prev, summary: val } : prev);
+                      }}
+                      className="flex-1 bg-yellow-100/90 border border-yellow-400 rounded-lg px-3.5 py-2 text-xs sm:text-sm font-semibold text-gray-900 leading-relaxed resize-none focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      placeholder="Açıklamaya aktarılacak özet metin..."
+                    />
+                    <button
+                      type="button"
+                      onClick={handleTransferPreviewToForm}
+                      className="shrink-0 bg-emerald-600 hover:bg-emerald-700 text-white px-7 py-3 rounded-xl font-black text-sm uppercase tracking-wider shadow-lg flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-95"
+                      title="Başlık, EBYS No, Tarih ve Özet Metni formdaki ilgili kutucuklara otomatik aktar"
+                    >
+                      <Icons.CheckCircle className="w-5 h-5 shrink-0" />
+                      <span>AKTAR</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
           {confirmSaveOpen && (
             <div className="fixed inset-0 bg-black/65 z-[75] backdrop-blur-sm flex justify-center items-center p-4" onClick={() => setConfirmSaveOpen(false)}>
               <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md p-5 sm:p-6 text-gray-900 space-y-4 border border-blue-200 font-sans" onClick={(e) => e.stopPropagation()}>
@@ -4531,9 +6304,12 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
       // Taslak Talepler State
       const [pendingDrafts, setPendingDrafts] = useState([]);
       const [outOfTrackingDrafts, setOutOfTrackingDrafts] = useState([]);
+      const [linkedDraftDocs, setLinkedDraftDocs] = useState([]);
       const [isDraftsLoading, setIsDraftsLoading] = useState(false);
       const [draftsError, setDraftsError] = useState(null);
       const [draftsScriptNeedsUpdate, setDraftsScriptNeedsUpdate] = useState(false);
+      const syncedDocKeysRef = useRef(new Set());
+      const lastFocusDraftSyncRef = useRef(0);
       const [isDraftsModalOpen, setIsDraftsModalOpen] = useState(false);
       const [draftToImport, setDraftToImport] = useState(null);
 
@@ -4669,6 +6445,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
           const result = await draftApi.getPendingDrafts();
           setPendingDrafts(result.drafts || []);
           setOutOfTrackingDrafts(result.outOfTrackingDrafts || []);
+          setLinkedDraftDocs(result.linkedDocs || []);
           setDraftsScriptNeedsUpdate(!!result.scriptNeedsUpdate);
         } catch (err) {
           console.warn("Taslak talepler çekilemedi:", err);
@@ -4680,7 +6457,123 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
 
       useEffect(() => {
         fetchPendingDrafts(true);
+        const onWindowFocus = () => {
+          const now = Date.now();
+          if (now - lastFocusDraftSyncRef.current > 30000) {
+            lastFocusDraftSyncRef.current = now;
+            fetchPendingDrafts(true);
+          }
+        };
+        window.addEventListener('focus', onWindowFocus);
+        return () => window.removeEventListener('focus', onWindowFocus);
       }, [fetchPendingDrafts]);
+
+      // Aktarılan (İşlemde veya Tamamlanan) bir işte L sütununa sonradan evrak bağlantısı eklenirse en son akış notu olarak otomatik ekle
+      useEffect(() => {
+        if (loading || !Array.isArray(demands) || demands.length === 0 || !Array.isArray(linkedDraftDocs) || linkedDraftDocs.length === 0) {
+          return;
+        }
+
+        const doesDocMatchDemand = (doc, demand) => {
+          if (!doc || !demand) return false;
+          const colA = String(doc.talepNo || '').trim();
+          const demandEbys = String(demand.ebysNumber || '').trim();
+          const colA8 = extractLast8EbysDigits(colA);
+          const dem8 = extractLast8EbysDigits(demandEbys);
+          if (colA && demandEbys) {
+            if (colA.toUpperCase() === demandEbys.toUpperCase()) return true;
+            if (colA8.length === 8 && dem8.length === 8) {
+              return colA8 === dem8;
+            }
+          }
+          const meta = extractDraftMetaFromDemand(demand);
+          if (meta) {
+            if (meta.talepNo && colA && String(meta.talepNo).trim().toUpperCase() === colA.toUpperCase()) return true;
+            if (meta.rowIndex && doc.rowIndex && Number(meta.rowIndex) === Number(doc.rowIndex)) return true;
+          }
+          return false;
+        };
+
+        const demandsToUpdate = [];
+        for (const doc of linkedDraftDocs) {
+          const safeLink = getSafeDocumentUrl(doc.belgeLinki);
+          if (!safeLink || isGenericDefaultDocumentUrl(safeLink)) continue;
+
+          const matchingDemand = demands.find(d => doesDocMatchDemand(doc, d));
+          if (!matchingDemand) continue;
+
+          const lowerLink = safeLink.toLowerCase();
+          const syncKey = `${matchingDemand.id}::${lowerLink}`;
+          if (syncedDocKeysRef.current.has(syncKey)) continue;
+
+          const alreadyInDesc = String(matchingDemand.description || '').toLowerCase().includes(lowerLink);
+          const historyArr = Array.isArray(matchingDemand.progressHistory) ? matchingDemand.progressHistory : [];
+          const alreadyInHistory = historyArr.some(h =>
+            h && (
+              String(h.docLinkUrl || '').toLowerCase() === lowerLink ||
+              String(h.description || '').toLowerCase().includes(lowerLink)
+            )
+          );
+
+          if (alreadyInDesc || alreadyInHistory) {
+            syncedDocKeysRef.current.add(syncKey);
+            continue;
+          }
+
+          syncedDocKeysRef.current.add(syncKey);
+
+          const existingTimes = historyArr
+            .filter(h => h && !String(h.description || '').includes('(SİSTEM NOTU)') && !h.isKalanIsler)
+            .map(h => new Date(h.date).getTime())
+            .filter(t => !isNaN(t));
+          const maxExistingTime = existingTimes.length > 0 ? Math.max(...existingTimes) : 0;
+          const noteDateIso = new Date(Math.max(Date.now(), maxExistingTime + 1000)).toISOString();
+          const uploadTimeDisplay = String(doc.belgeYuklemeTarihi || '').trim() || new Date().toLocaleString('tr-TR', {
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit'
+          });
+
+          const newDocNote = {
+            date: noteDateIso,
+            description: `EVRAK YÜKLENDİ (${uploadTimeDisplay}) — TIKLA GÖR: ${safeLink}`,
+            docLinkUrl: safeLink,
+            isSupportNote: false,
+            isDocUploadNote: true
+          };
+
+          demandsToUpdate.push({
+            ...matchingDemand,
+            progressHistory: [...historyArr, newDocNote]
+          });
+        }
+
+        if (demandsToUpdate.length === 0) return;
+
+        setDemands(prev => {
+          const updatedMap = new Map(demandsToUpdate.map(d => [d.id, d]));
+          const next = prev.map(d => updatedMap.get(d.id) || d);
+          try { localStorage.setItem('task_line_demands_cache', JSON.stringify(next)); } catch (e) {}
+          return next;
+        });
+
+        setSelectedDemandForProgress(prev => {
+          if (!prev) return prev;
+          const matched = demandsToUpdate.find(d => d.id === prev.id);
+          return matched || prev;
+        });
+
+        demandsToUpdate.forEach(async (updatedDemand) => {
+          try {
+            await api.saveDemand(updatedDemand);
+            showToast(`"${updatedDemand.ebysNumber || updatedDemand.title}" için L sütunu evrak bağlantısı en son akış notuna eklendi.`);
+          } catch (err) {
+            console.warn('Otomatik evrak akış notu kaydedilemedi:', err);
+          }
+        });
+      }, [demands, linkedDraftDocs, loading]);
 
       const handleOpenDraftsModal = () => {
         setIsDraftsModalOpen(true);
