@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="google-script-url" content="https://script.google.com/macros/s/AKfycbwyJ9sgEJMntB-vihFlJXfvRBTZDkXKUpadEPjlUxx3ipsG852IdrcqEmfKZF9gKmPh/exec" />
   <meta name="excel-script-url" content="https://script.google.com/macros/s/AKfycbys4kKFJI87wbn155z6jphH7D5qgC45FWUvzzxi9n4-YfYDdRxY72fMWTaTGMxvkXqN-g/exec" />
-  <meta name="draft-script-url" content="https://script.google.com/macros/s/AKfycbxk1H3J_nJ7TaG3UNXq6IqWZy1NKwqSzKjKHPId9h9o5656c9ziUi-T90K27DPD7zTB/exec" />
+  <meta name="draft-script-url" content="https://script.google.com/macros/s/AKfycbwyJ9sgEJMntB-vihFlJXfvRBTZDkXKUpadEPjlUxx3ipsG852IdrcqEmfKZF9gKmPh/exec" />
   <title>Task Line</title>
   <meta name="description" content="Talep ve İş Akış Takip Sistemi" />
   <meta property="og:title" content="Task Line" />
@@ -170,7 +170,7 @@
 
     const getDraftScriptUrl = () => {
       const draftMetaTag = document.querySelector('meta[name="draft-script-url"]');
-      return draftMetaTag ? draftMetaTag.getAttribute('content') : 'https://script.google.com/macros/s/AKfycbxk1H3J_nJ7TaG3UNXq6IqWZy1NKwqSzKjKHPId9h9o5656c9ziUi-T90K27DPD7zTB/exec';
+      return draftMetaTag ? draftMetaTag.getAttribute('content') : 'https://script.google.com/macros/s/AKfycbwyJ9sgEJMntB-vihFlJXfvRBTZDkXKUpadEPjlUxx3ipsG852IdrcqEmfKZF9gKmPh/exec';
     };
 
     const normalizeTrText = (val) => String(val || '').trim().toLocaleUpperCase('tr-TR');
@@ -270,13 +270,37 @@
       return foldTrForCheck(durum) === 'TASKLINE TAKIP DISI';
     };
 
-    let resolvedDraftScriptUrl = '';
+    let resolvedDraftScriptUrl = (() => {
+      try {
+        return localStorage.getItem('task_line_resolved_draft_url') || '';
+      } catch (e) {
+        return '';
+      }
+    })();
+
+    const fetchWithTimeout = async (url, options = {}, timeoutMs = 7000) => {
+      if (typeof AbortController === 'undefined') {
+        return fetch(url, options);
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...options, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
 
     const draftApi = {
       getPendingDrafts: async () => {
         const primaryUrl = getDraftScriptUrl();
         const secondaryUrl = getScriptUrl();
-        const candidateUrls = [primaryUrl, secondaryUrl].filter((u, idx, arr) => u && arr.indexOf(u) === idx);
+        const candidateUrls = [
+          resolvedDraftScriptUrl,
+          primaryUrl,
+          secondaryUrl
+        ].filter((u, idx, arr) => u && arr.indexOf(u) === idx);
+
         if (candidateUrls.length === 0) throw new Error("Taslak Portal URL bulunamadı");
 
         const parseDraftResponse = (json) => {
@@ -296,15 +320,15 @@
         };
 
         const tryUrl = async (baseUrl) => {
-          // 1. Try GET ?action=getPendingDrafts
+          // 1. Hızlı GET isteği (7 sn zaman aşımı ile doğrudan doGet çağrılır)
           try {
             const sep = baseUrl.includes('?') ? '&' : '?';
-            const getRes = await fetch(`${baseUrl}${sep}action=getPendingDrafts&_t=${Date.now()}`, {
+            const getRes = await fetchWithTimeout(`${baseUrl}${sep}action=getPendingDrafts&_t=${Date.now()}`, {
               method: 'GET',
               mode: 'cors',
               credentials: 'omit',
               redirect: 'follow'
-            });
+            }, 7000);
             if (getRes.ok) {
               const contentType = getRes.headers.get('content-type') || '';
               const text = await getRes.text();
@@ -317,24 +341,34 @@
               }
             }
           } catch (e) {
-            // Fall through to POST
+            // GET zaman aşımına uğrarsa veya hata verirse POST dene
           }
 
-          // 2. Fallback POST { action: 'getPendingDrafts' }
-          const postRes = await fetch(baseUrl, {
-            method: 'POST',
-            mode: 'cors',
-            credentials: 'omit',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({ action: 'getPendingDrafts', payload: {} }),
-            redirect: 'follow'
-          });
-          if (!postRes.ok) throw new Error(`Taslak Portal hatası: ${postRes.status}`);
-          const postJson = await postRes.json();
-          const parsedPost = parseDraftResponse(postJson);
-          if (!parsedPost.needsUpdate) {
-            return { drafts: parsedPost.list, outOfTrackingDrafts: parsedPost.outOfTrackingList || [], linkedDocs: parsedPost.linkedDocs || [], scriptNeedsUpdate: false };
+          // 2. Yedek POST isteği (7 sn zaman aşımı ile)
+          try {
+            const postRes = await fetchWithTimeout(baseUrl, {
+              method: 'POST',
+              mode: 'cors',
+              credentials: 'omit',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({ action: 'getPendingDrafts', payload: {} }),
+              redirect: 'follow'
+            }, 7000);
+            if (postRes.ok) {
+              const contentType = postRes.headers.get('content-type') || '';
+              const text = await postRes.text();
+              if (contentType.includes('application/json') || text.trim().startsWith('{') || text.trim().startsWith('[')) {
+                const postJson = JSON.parse(text);
+                const parsedPost = parseDraftResponse(postJson);
+                if (!parsedPost.needsUpdate) {
+                  return { drafts: parsedPost.list, outOfTrackingDrafts: parsedPost.outOfTrackingList || [], linkedDocs: parsedPost.linkedDocs || [], scriptNeedsUpdate: false };
+                }
+              }
+            }
+          } catch (e) {
+            // POST da başarısız oldu
           }
+
           return { drafts: [], outOfTrackingDrafts: [], linkedDocs: [], scriptNeedsUpdate: true };
         };
 
@@ -345,10 +379,12 @@
             if (!res.scriptNeedsUpdate) {
               resolvedDraftScriptUrl = candidate;
               try {
+                localStorage.setItem('task_line_resolved_draft_url', candidate);
                 localStorage.setItem('task_line_drafts_cache', JSON.stringify({
                   drafts: res.drafts || [],
                   outOfTrackingDrafts: res.outOfTrackingDrafts || [],
-                  linkedDocs: res.linkedDocs || []
+                  linkedDocs: res.linkedDocs || [],
+                  updatedAt: Date.now()
                 }));
               } catch (e) {}
               return res;
@@ -358,6 +394,7 @@
           }
         }
 
+        // İnternet kesintisi veya zaman aşımında yerel önbellekten yükle
         try {
           const cachedDraftsRaw = localStorage.getItem('task_line_drafts_cache');
           if (cachedDraftsRaw) {
@@ -495,6 +532,38 @@
         }
       }
       return null;
+    };
+
+    const extractAllDraftMetasFromDemand = (demand) => {
+      if (!demand) return [];
+      const results = [];
+      const seen = new Set();
+      const addMeta = (talepNo, rowIndex) => {
+        const cleanTalep = String(talepNo || '').trim();
+        const cleanRow = Number(rowIndex) || 0;
+        if (!cleanTalep && !cleanRow) return;
+        const key = `${cleanTalep}|${cleanRow}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        results.push({ talepNo: cleanTalep, rowIndex: cleanRow });
+      };
+      if (Array.isArray(demand.draftSources)) {
+        demand.draftSources.forEach(ds => {
+          if (ds) addMeta(ds.talepNo, ds.rowIndex);
+        });
+      }
+      if (demand.draftSource) {
+        addMeta(demand.draftSource.talepNo, demand.draftSource.rowIndex);
+      }
+      const history = Array.isArray(demand.progressHistory) ? demand.progressHistory : [];
+      for (const item of history) {
+        if (item && typeof item.description === 'string' && item.description.includes('TASLAK_KAYNAK')) {
+          const talepMatch = item.description.match(/TALEP_NO:\s*([^|\n]+)/i);
+          const rowMatch = item.description.match(/SATIR:\s*(\d+)/i);
+          addMeta(talepMatch ? talepMatch[1].trim() : '', rowMatch ? parseInt(rowMatch[1], 10) : 0);
+        }
+      }
+      return results;
     };
 
     const parseDraftDateToISOInput = (dateStr) => {
@@ -845,6 +914,21 @@
       LayoutList: ({ className = "w-5 h-5" }) => (
         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" className={className}>
           <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5" />
+        </svg>
+      ),
+      Check: ({ className = "w-4 h-4" }) => (
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2.5} stroke="currentColor" className={className}>
+          <path strokeLinecap="round" strokeLinejoin="round" d="m4.5 12.75 6 6 9-13.5" />
+        </svg>
+      ),
+      Upload: ({ className = "w-4 h-4" }) => (
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className={className}>
+          <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" />
+        </svg>
+      ),
+      FileText: ({ className = "w-5 h-5" }) => (
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" className={className}>
+          <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 0 0-3.375-3.375h-1.5A1.125 1.125 0 0 1 13.5 7.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H8.25m2.25 0H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 0 0-9-9Z" />
         </svg>
       )
     };
@@ -2994,6 +3078,255 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
       };
     };
 
+    const extractPdfDetailsLocally = async (buffer) => {
+      if (!window.pdfjsLib) return { extractedText: '', ebysNumber: '', ebysDate: '', ebysDateIso: '', subject: '', page1ImageBase64: '' };
+      let pdfDoc = null;
+      try {
+        pdfDoc = await window.pdfjsLib.getDocument({ data: buffer.slice(0) }).promise;
+        const allLinesText = [];
+        let foundEbys = '';
+        let foundDateDisplay = '';
+        let foundDateIso = '';
+        let foundSubject = '';
+
+        for (let p = 1; p <= pdfDoc.numPages; p++) {
+          const page = await pdfDoc.getPage(p);
+          const viewport = page.getViewport({ scale: 1.0 });
+          const textContent = await page.getTextContent();
+          const items = Array.isArray(textContent?.items) ? textContent.items : [];
+          const positioned = [];
+          for (const item of items) {
+            if (!item.str || !item.str.trim()) continue;
+            const tx = window.pdfjsLib.Util.transform(viewport.transform, item.transform);
+            const left = tx[4];
+            const top = tx[5];
+            positioned.push({ str: item.str, left, top });
+          }
+          positioned.sort((a, b) => (Math.abs(a.top - b.top) < 6 ? a.left - b.left : a.top - b.top));
+          const lines = [];
+          for (const pt of positioned) {
+            const last = lines[lines.length - 1];
+            if (last && Math.abs(last.top - pt.top) <= 6) {
+              last.parts.push(pt);
+              last.text = last.parts.map(x => x.str).join(' ').replace(/\s+/g, ' ').trim();
+            } else {
+              lines.push({ top: pt.top, left: pt.left, parts: [pt], text: pt.str.trim() });
+            }
+          }
+          for (let idx = 0; idx < lines.length; idx++) {
+            const line = lines[idx];
+            allLinesText.push(line.text);
+            if (p === 1) {
+              const topPct = (line.top / viewport.height) * 100;
+              if (!foundEbys && topPct < 42 && (/^say[ıi]\b/i.test(line.text) || /E-\d{4,}/i.test(line.text))) {
+                const leftText = line.parts
+                  .filter(pt => (pt.left / viewport.width) < 0.65)
+                  .map(pt => pt.str)
+                  .join(' ');
+                const ebysExtracted = extractLast8EbysDigits(leftText) || extractLast8EbysDigits(line.text);
+                if (ebysExtracted) foundEbys = ebysExtracted;
+
+                const rightText = line.parts
+                  .filter(pt => (pt.left / viewport.width) >= 0.58)
+                  .map(pt => pt.str)
+                  .join(' ');
+                const dm = rightText.match(/(\d{1,2}[./-]\d{1,2}[./-]\d{4})/) || line.text.match(/(\d{1,2}[./-]\d{1,2}[./-]\d{4})/);
+                if (dm) {
+                  const parsedD = parsePdfDateStrict(dm[1]);
+                  if (parsedD.iso) {
+                    foundDateIso = parsedD.iso;
+                    foundDateDisplay = parsedD.display;
+                  }
+                }
+              }
+
+              if (!foundSubject && topPct < 48 && /^konu\s*:/i.test(line.text)) {
+                const colonPos = line.text.indexOf(':');
+                const subjParts = [colonPos !== -1 ? line.text.slice(colonPos + 1).trim() : ''];
+                let prevTop = line.top;
+                const konuLeft = line.left;
+                for (let k = idx + 1; k < Math.min(lines.length, idx + 4); k++) {
+                  const nextLine = lines[k];
+                  const nextTopPct = (nextLine.top / viewport.height) * 100;
+                  const dy = nextLine.top - prevTop;
+                  const nextLower = nextLine.text.toLocaleLowerCase('tr-TR');
+                  const isStopLine =
+                    dy > 22 ||
+                    nextTopPct > 48 ||
+                    /^(ilgi|sayın|ek\s*:|dağıtım)/i.test(nextLine.text) ||
+                    /(başkanlığına|müdürlüğüne|makamına|valiliğine|bakanlığına|komutanlığına)\s*$/i.test(nextLine.text) ||
+                    (nextLine.text === nextLine.text.toLocaleUpperCase('tr-TR') && nextLine.text.length > 8 && nextLine.left > viewport.width * 0.25) ||
+                    nextLine.left < konuLeft + 15;
+                  if (isStopLine) break;
+                  if (nextLower.trim()) {
+                    subjParts.push(nextLine.text.trim());
+                    prevTop = nextLine.top;
+                  }
+                }
+                foundSubject = subjParts.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+              }
+            }
+          }
+        }
+
+        const extractedText = allLinesText.join('\n').trim();
+        let page1ImageBase64 = '';
+        if (extractedText.length < 120 && pdfDoc.numPages >= 1) {
+          try {
+            const p1 = await pdfDoc.getPage(1);
+            const vp = p1.getViewport({ scale: 1.35 });
+            const c = document.createElement('canvas');
+            c.width = Math.floor(vp.width);
+            c.height = Math.floor(vp.height);
+            const ctx = c.getContext('2d');
+            if (ctx) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, c.width, c.height);
+              await p1.render({ canvasContext: ctx, viewport: vp }).promise;
+              page1ImageBase64 = c.toDataURL('image/jpeg', 0.82).split(',')[1] || '';
+            }
+          } catch (imgErr) {
+            console.warn('Sayfa 1 görsel dönüştürme uyarısı:', imgErr);
+          }
+        }
+
+        return {
+          extractedText,
+          ebysNumber: foundEbys,
+          ebysDate: foundDateDisplay,
+          ebysDateIso: foundDateIso,
+          subject: foundSubject,
+          page1ImageBase64
+        };
+      } catch (err) {
+        console.warn('Yerel PDF metin okuma uyarısı:', err);
+        return { extractedText: '', ebysNumber: '', ebysDate: '', ebysDateIso: '', subject: '', page1ImageBase64: '' };
+      } finally {
+        if (pdfDoc && typeof pdfDoc.destroy === 'function') {
+          try { pdfDoc.destroy(); } catch (e) {}
+        }
+      }
+    };
+
+    const convertDraftToDemandFields = (draft, defaultEbysNumber = '', defaultEbysDate = '') => {
+      if (!draft) return null;
+      const upper = (s) => String(s || '').trim().toLocaleUpperCase('tr-TR');
+      const rawType = `${upper(draft.talepTuru)} ${upper(draft.formBasligi)}`;
+      let mappedType = DemandType.MALZEME;
+      if (rawType.includes('ONARIM') || rawType.includes('BAKIM')) mappedType = DemandType.ONARIM;
+      else if (rawType.includes('KALİBRASYON') || rawType.includes('KALIBRASYON')) mappedType = DemandType.KALIBRASYON;
+      else if (rawType.includes('EĞİTİM') || rawType.includes('EGITIM')) mappedType = DemandType.EGITIM;
+      else if (rawType.includes('YATIRIM')) mappedType = DemandType.MALZEME_YATIRIM;
+      else if (rawType.includes('ABONELİK') || rawType.includes('ABONELIK')) mappedType = DemandType.ABONELIK;
+      else if (rawType.includes('HİZMET') || rawType.includes('HIZMET')) mappedType = DemandType.HIZMET;
+
+      const normUnit = (s) => upper(s).replace(/[\s\-_]/g, '');
+      const matchedUnits = [];
+      const candidateUnitSources = [draft.birim, draft.kuyrukNo].filter(Boolean);
+      for (const src of candidateUnitSources) {
+        const normSrc = normUnit(src);
+        const found = Object.values(RequestingUnit).find(u => normSrc === normUnit(u) || normSrc.includes(normUnit(u)));
+        if (found && !matchedUnits.includes(found)) {
+          matchedUnits.push(found);
+        }
+      }
+      if (matchedUnits.length === 0 && draft.birim) {
+        matchedUnits.push(upper(draft.birim));
+      }
+
+      const titleParts = [draft.kuyrukNo, draft.malzemeOzet].filter(Boolean).map(upper);
+      const autoTitle = titleParts.length > 0
+        ? titleParts.join(' - ')
+        : upper(draft.formBasligi || draft.talepTuru || `TASLAK TALEP ${draft.talepNo}`);
+
+      const descLines = [
+        draft.formBasligi ? `<div><b>FORM BAŞLIĞI:</b> ${upper(draft.formBasligi)}</div>` : '',
+        draft.talepNo ? `<div><b>TASLAK TALEP NO:</b> ${upper(draft.talepNo)}</div>` : '',
+        draft.birim ? `<div><b>BİRİM / HAVA ARACI:</b> ${upper(draft.birim)}</div>` : '',
+        draft.kuyrukNo ? `<div><b>KUYRUK / TESCİL NO:</b> ${upper(draft.kuyrukNo)}</div>` : '',
+        draft.malzemeOzet ? `<div><b>MALZEME / İŞLEM ÖZETİ:</b> ${upper(draft.malzemeOzet)}</div>` : '',
+        draft.talepEden ? `<div><b>TALEP EDEN PERSONEL:</b> ${upper(draft.talepEden)}</div>` : '',
+        draft.tarih ? `<div><b>TALEP TARİHİ:</b> ${upper(draft.tarih)}</div>` : '',
+        hasSignedDocument(draft)
+          ? `<div><b>YÜKLENEN BELGE (${upper(draft.islakImzaliBelge || 'ISLAK İMZALI TARANMIŞ')}${(draft.belgeYuklemeTarihi || draft.tarih) ? ' - ' + upper(draft.belgeYuklemeTarihi || draft.tarih) : ''}):</b> <a href="${getSafeDocumentUrl(draft.belgeLinki) || SIGNED_DOC_DEFAULT_FOLDER_URL}" target="_blank" rel="noopener noreferrer">${getSafeDocumentUrl(draft.belgeLinki) || SIGNED_DOC_DEFAULT_FOLDER_URL}</a></div>`
+          : ''
+      ].filter(Boolean).join('');
+
+      return {
+        title: autoTitle,
+        description: descLines,
+        assignedToUnits: [],
+        assignedUnitToAdd: '',
+        type: mappedType,
+        requestingUnits: matchedUnits,
+        unitToAdd: '',
+        priority: DemandPriority.ORTA,
+        status: DemandStatus.ISLEMDE,
+        ebysNumber: defaultEbysNumber || '',
+        ebysDate: defaultEbysDate || parseDraftDateToISOInput(draft.tarih),
+        addAssignedToList: false
+      };
+    };
+
+    const buildCombinedDraftInitialNote = (draftsList) => {
+      if (!Array.isArray(draftsList) || draftsList.length === 0) return '';
+      const parts = draftsList.map(d => {
+        const segs = [];
+        if (d.talepNo) segs.push(`Talep #${d.talepNo}`);
+        if (d.kuyrukNo) segs.push(d.kuyrukNo);
+        if (d.malzemeOzet) segs.push(d.malzemeOzet);
+        else if (d.formBasligi) segs.push(d.formBasligi);
+        return segs.filter(Boolean).join(' - ') || 'İş';
+      });
+      return `${parts.join(' / ')} işleri tek bir yazıda talepte birleştirilmiştir.`;
+    };
+
+    const convertMultipleDraftsToDemandFields = (draftsList, defaultEbysNumber = '', defaultEbysDate = '') => {
+      if (!Array.isArray(draftsList) || draftsList.length === 0) return null;
+      if (draftsList.length === 1) {
+        return convertDraftToDemandFields(draftsList[0], defaultEbysNumber, defaultEbysDate);
+      }
+      const upper = (s) => String(s || '').trim().toLocaleUpperCase('tr-TR');
+      const perDraftFields = draftsList.map(d => convertDraftToDemandFields(d, defaultEbysNumber, defaultEbysDate)).filter(Boolean);
+
+      const combinedUnits = [];
+      perDraftFields.forEach(f => {
+        (f.requestingUnits || []).forEach(u => {
+          if (u && !combinedUnits.includes(u)) combinedUnits.push(u);
+        });
+      });
+
+      const titleList = [];
+      perDraftFields.forEach(f => {
+        if (f.title && !titleList.includes(f.title)) titleList.push(f.title);
+      });
+      const combinedTitle = titleList.join(' / ');
+
+      const combinedDescription = draftsList.map((d, idx) => {
+        const single = convertDraftToDemandFields(d);
+        const headerTag = `<div><b>--- ${idx + 1}. TASLAK (${upper(d.talepNo || `SATIR ${d.rowIndex}`)}) ---</b></div>`;
+        return headerTag + (single ? single.description : '');
+      }).join('<div><br/></div>');
+
+      const firstType = perDraftFields[0]?.type || DemandType.MALZEME;
+      const firstDate = defaultEbysDate || (perDraftFields.find(f => f.ebysDate)?.ebysDate) || parseDraftDateToISOInput(draftsList[0]?.tarih);
+
+      return {
+        title: combinedTitle,
+        description: combinedDescription,
+        assignedToUnits: [],
+        assignedUnitToAdd: '',
+        type: firstType,
+        requestingUnits: combinedUnits,
+        unitToAdd: '',
+        priority: DemandPriority.ORTA,
+        status: DemandStatus.ISLEMDE,
+        ebysNumber: defaultEbysNumber || '',
+        ebysDate: firstDate,
+        addAssignedToList: false
+      };
+    };
+
     // --- PdfHighlighterViewer (Tarayıcı Stili PDF Ön İzleme + Sarı Dolgu Vurgusu + Serbest Alan Seçimi) ---
     const PdfHighlighterViewer = ({
       fileBuffer,
@@ -3860,7 +4193,14 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
     };
 
     // --- DemandModal (Yeni/Düzenle) ---
-    const DemandModal = ({ isOpen, onClose, onSave, demandToEdit, draftToImport, storedAssignedNames = [] }) => {
+    const DemandModal = ({ isOpen, onClose, onSave, demandToEdit, draftToImport, draftsToImport = [], storedAssignedNames = [] }) => {
+      const activeImportDrafts = React.useMemo(() => {
+        if (Array.isArray(draftsToImport) && draftsToImport.length > 0) return draftsToImport;
+        return draftToImport ? [draftToImport] : [];
+      }, [draftToImport, draftsToImport]);
+      const isBulkDraftImport = activeImportDrafts.length > 1;
+      const hasDraftImport = activeImportDrafts.length > 0;
+
       const [formData, setFormData] = useState({ title: '', description: '', assignedToUnits: [], assignedUnitToAdd: '', type: DemandType.MALZEME, requestingUnits: [], unitToAdd: '', priority: DemandPriority.ORTA, status: DemandStatus.ISLEMDE, ebysNumber: '', ebysDate: '', addAssignedToList: false });
       const [checklistInput, setChecklistInput] = useState('');
       const [processedChecklist, setProcessedChecklist] = useState([]);
@@ -3880,6 +4220,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
       const [checklistHeaders, setChecklistHeaders] = useState([]);
       const [checklistMap, setChecklistMap] = useState({ name: '', pn: '', sn: '', qty: '' });
       const [showSignedDocGuide, setShowSignedDocGuide] = useState(false);
+      const [signedDocDraft, setSignedDocDraft] = useState(null);
       const [submitError, setSubmitError] = useState('');
       const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
       const [aiPreviewData, setAiPreviewData] = useState(null);
@@ -3902,7 +4243,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
           setIsAiPreviewOpen(false);
           return;
         }
-        if (!justOpened && !demandToEdit && !draftToImport) return;
+        if (!justOpened && !demandToEdit && !hasDraftImport) return;
         if (demandToEdit) {
           let dateStr = '';
           if (demandToEdit.ebysDate && demandToEdit.ebysDate !== 'N/A') {
@@ -3929,63 +4270,9 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
           setTransferToMaterialList(true);
           setShowMaterialTable(false);
           setMaterialTableMode('selection');
-        } else if (draftToImport) {
-          const upper = (s) => String(s || '').trim().toLocaleUpperCase('tr-TR');
-          const rawType = `${upper(draftToImport.talepTuru)} ${upper(draftToImport.formBasligi)}`;
-          let mappedType = DemandType.MALZEME;
-          if (rawType.includes('ONARIM') || rawType.includes('BAKIM')) mappedType = DemandType.ONARIM;
-          else if (rawType.includes('KALİBRASYON') || rawType.includes('KALIBRASYON')) mappedType = DemandType.KALIBRASYON;
-          else if (rawType.includes('EĞİTİM') || rawType.includes('EGITIM')) mappedType = DemandType.EGITIM;
-          else if (rawType.includes('YATIRIM')) mappedType = DemandType.MALZEME_YATIRIM;
-          else if (rawType.includes('ABONELİK') || rawType.includes('ABONELIK')) mappedType = DemandType.ABONELIK;
-          else if (rawType.includes('HİZMET') || rawType.includes('HIZMET')) mappedType = DemandType.HIZMET;
-
-          const normUnit = (s) => upper(s).replace(/[\s\-_]/g, '');
-          const matchedUnits = [];
-          const candidateUnitSources = [draftToImport.birim, draftToImport.kuyrukNo].filter(Boolean);
-          for (const src of candidateUnitSources) {
-            const normSrc = normUnit(src);
-            const found = Object.values(RequestingUnit).find(u => normSrc === normUnit(u) || normSrc.includes(normUnit(u)));
-            if (found && !matchedUnits.includes(found)) {
-              matchedUnits.push(found);
-            }
-          }
-          if (matchedUnits.length === 0 && draftToImport.birim) {
-            matchedUnits.push(upper(draftToImport.birim));
-          }
-
-          const titleParts = [draftToImport.kuyrukNo, draftToImport.malzemeOzet].filter(Boolean).map(upper);
-          const autoTitle = titleParts.length > 0
-            ? titleParts.join(' - ')
-            : upper(draftToImport.formBasligi || draftToImport.talepTuru || `TASLAK TALEP ${draftToImport.talepNo}`);
-
-          const descLines = [
-            draftToImport.formBasligi ? `<div><b>FORM BAŞLIĞI:</b> ${upper(draftToImport.formBasligi)}</div>` : '',
-            draftToImport.talepNo ? `<div><b>TASLAK TALEP NO:</b> ${upper(draftToImport.talepNo)}</div>` : '',
-            draftToImport.birim ? `<div><b>BİRİM / HAVA ARACI:</b> ${upper(draftToImport.birim)}</div>` : '',
-            draftToImport.kuyrukNo ? `<div><b>KUYRUK / TESCİL NO:</b> ${upper(draftToImport.kuyrukNo)}</div>` : '',
-            draftToImport.malzemeOzet ? `<div><b>MALZEME / İŞLEM ÖZETİ:</b> ${upper(draftToImport.malzemeOzet)}</div>` : '',
-            draftToImport.talepEden ? `<div><b>TALEP EDEN PERSONEL:</b> ${upper(draftToImport.talepEden)}</div>` : '',
-            draftToImport.tarih ? `<div><b>TALEP TARİHİ:</b> ${upper(draftToImport.tarih)}</div>` : '',
-            hasSignedDocument(draftToImport)
-              ? `<div><b>YÜKLENEN BELGE (${upper(draftToImport.islakImzaliBelge || 'ISLAK İMZALI TARANMIŞ')}${(draftToImport.belgeYuklemeTarihi || draftToImport.tarih) ? ' - ' + upper(draftToImport.belgeYuklemeTarihi || draftToImport.tarih) : ''}):</b> <a href="${getSafeDocumentUrl(draftToImport.belgeLinki) || SIGNED_DOC_DEFAULT_FOLDER_URL}" target="_blank" rel="noopener noreferrer">${getSafeDocumentUrl(draftToImport.belgeLinki) || SIGNED_DOC_DEFAULT_FOLDER_URL}</a></div>`
-              : ''
-          ].filter(Boolean).join('');
-
-          setFormData({
-            title: autoTitle,
-            description: descLines,
-            assignedToUnits: [],
-            assignedUnitToAdd: '',
-            type: mappedType,
-            requestingUnits: matchedUnits,
-            unitToAdd: '',
-            priority: DemandPriority.ORTA,
-            status: DemandStatus.ISLEMDE,
-            ebysNumber: '',
-            ebysDate: parseDraftDateToISOInput(draftToImport.tarih),
-            addAssignedToList: false
-          });
+        } else if (hasDraftImport) {
+          const importedFields = convertMultipleDraftsToDemandFields(activeImportDrafts);
+          setFormData(importedFields);
           setChecklistInput('');
           setProcessedChecklist([]);
           setManualChecklistItems([{ name: '', partNo: '', serialNo: '', requested: 0 }]);
@@ -4004,6 +4291,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
         setChecklistWorkbook(null);
         setChecklistActiveSheet('');
         setShowSignedDocGuide(false);
+        setSignedDocDraft(null);
         setSubmitError('');
         setConfirmSaveOpen(false);
         setAiPreviewData(null);
@@ -4015,7 +4303,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
         setPendingRegionSelection(null);
         setRegionTransferNotice('');
         setPdfTransferSuccessNotice('');
-      }, [demandToEdit, draftToImport, isOpen]);
+      }, [demandToEdit, activeImportDrafts, isOpen]);
 
       const arrayBufferToBase64 = (buffer) => {
         const bytes = new Uint8Array(buffer);
@@ -4052,136 +4340,6 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
           return temp.innerHTML;
         }
         return `${current}<div><br/></div>${formattedSummaryHtml}`;
-      };
-
-      const extractPdfDetailsLocally = async (buffer) => {
-        if (!window.pdfjsLib) return { extractedText: '', ebysNumber: '', ebysDate: '', ebysDateIso: '', subject: '' };
-        let pdfDoc = null;
-        try {
-          pdfDoc = await window.pdfjsLib.getDocument({ data: buffer.slice(0) }).promise;
-          const allLinesText = [];
-          let foundEbys = '';
-          let foundDateDisplay = '';
-          let foundDateIso = '';
-          let foundSubject = '';
-
-          for (let p = 1; p <= pdfDoc.numPages; p++) {
-            const page = await pdfDoc.getPage(p);
-            const viewport = page.getViewport({ scale: 1.0 });
-            const textContent = await page.getTextContent();
-            const items = Array.isArray(textContent?.items) ? textContent.items : [];
-            const positioned = [];
-            for (const item of items) {
-              if (!item.str || !item.str.trim()) continue;
-              const tx = window.pdfjsLib.Util.transform(viewport.transform, item.transform);
-              const left = tx[4];
-              const top = tx[5];
-              positioned.push({ str: item.str, left, top });
-            }
-            positioned.sort((a, b) => (Math.abs(a.top - b.top) < 6 ? a.left - b.left : a.top - b.top));
-            const lines = [];
-            for (const pt of positioned) {
-              const last = lines[lines.length - 1];
-              if (last && Math.abs(last.top - pt.top) <= 6) {
-                last.parts.push(pt);
-                last.text = last.parts.map(x => x.str).join(' ').replace(/\s+/g, ' ').trim();
-              } else {
-                lines.push({ top: pt.top, left: pt.left, parts: [pt], text: pt.str.trim() });
-              }
-            }
-            for (let idx = 0; idx < lines.length; idx++) {
-              const line = lines[idx];
-              allLinesText.push(line.text);
-              if (p === 1) {
-                const topPct = (line.top / viewport.height) * 100;
-                if (!foundEbys && topPct < 42 && (/^say[ıi]\b/i.test(line.text) || /E-\d{4,}/i.test(line.text))) {
-                  const leftText = line.parts
-                    .filter(pt => (pt.left / viewport.width) < 0.65)
-                    .map(pt => pt.str)
-                    .join(' ');
-                  const ebysExtracted = extractLast8EbysDigits(leftText) || extractLast8EbysDigits(line.text);
-                  if (ebysExtracted) foundEbys = ebysExtracted;
-
-                  const rightText = line.parts
-                    .filter(pt => (pt.left / viewport.width) >= 0.58)
-                    .map(pt => pt.str)
-                    .join(' ');
-                  const dm = rightText.match(/(\d{1,2}[./-]\d{1,2}[./-]\d{4})/) || line.text.match(/(\d{1,2}[./-]\d{1,2}[./-]\d{4})/);
-                  if (dm) {
-                    const parsedD = parsePdfDateStrict(dm[1]);
-                    if (parsedD.iso) {
-                      foundDateIso = parsedD.iso;
-                      foundDateDisplay = parsedD.display;
-                    }
-                  }
-                }
-
-                if (!foundSubject && topPct < 48 && /^konu\s*:/i.test(line.text)) {
-                  const colonPos = line.text.indexOf(':');
-                  const subjParts = [colonPos !== -1 ? line.text.slice(colonPos + 1).trim() : ''];
-                  let prevTop = line.top;
-                  const konuLeft = line.left;
-                  for (let k = idx + 1; k < Math.min(lines.length, idx + 4); k++) {
-                    const nextLine = lines[k];
-                    const nextTopPct = (nextLine.top / viewport.height) * 100;
-                    const dy = nextLine.top - prevTop;
-                    const nextLower = nextLine.text.toLocaleLowerCase('tr-TR');
-                    const isStopLine =
-                      dy > 22 ||
-                      nextTopPct > 48 ||
-                      /^(ilgi|sayın|ek\s*:|dağıtım)/i.test(nextLine.text) ||
-                      /(başkanlığına|müdürlüğüne|makamına|valiliğine|bakanlığına|komutanlığına)\s*$/i.test(nextLine.text) ||
-                      (nextLine.text === nextLine.text.toLocaleUpperCase('tr-TR') && nextLine.text.length > 8 && nextLine.left > viewport.width * 0.25) ||
-                      nextLine.left < konuLeft + 15;
-                    if (isStopLine) break;
-                    if (nextLower.trim()) {
-                      subjParts.push(nextLine.text.trim());
-                      prevTop = nextLine.top;
-                    }
-                  }
-                  foundSubject = subjParts.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
-                }
-              }
-            }
-          }
-
-          const extractedText = allLinesText.join('\n').trim();
-          let page1ImageBase64 = '';
-          if (extractedText.length < 120 && pdfDoc.numPages >= 1) {
-            try {
-              const p1 = await pdfDoc.getPage(1);
-              const vp = p1.getViewport({ scale: 1.35 });
-              const c = document.createElement('canvas');
-              c.width = Math.floor(vp.width);
-              c.height = Math.floor(vp.height);
-              const ctx = c.getContext('2d');
-              if (ctx) {
-                ctx.fillStyle = '#ffffff';
-                ctx.fillRect(0, 0, c.width, c.height);
-                await p1.render({ canvasContext: ctx, viewport: vp }).promise;
-                page1ImageBase64 = c.toDataURL('image/jpeg', 0.82).split(',')[1] || '';
-              }
-            } catch (imgErr) {
-              console.warn('Sayfa 1 görsel dönüştürme uyarısı:', imgErr);
-            }
-          }
-
-          return {
-            extractedText,
-            ebysNumber: foundEbys,
-            ebysDate: foundDateDisplay,
-            ebysDateIso: foundDateIso,
-            subject: foundSubject,
-            page1ImageBase64
-          };
-        } catch (err) {
-          console.warn('Yerel PDF metin okuma uyarısı:', err);
-          return { extractedText: '', ebysNumber: '', ebysDate: '', ebysDateIso: '', subject: '', page1ImageBase64: '' };
-        } finally {
-          if (pdfDoc && typeof pdfDoc.destroy === 'function') {
-            try { pdfDoc.destroy(); } catch (e) {}
-          }
-        }
       };
 
       const handlePdfUpload = async (e) => {
@@ -4871,7 +5029,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
         <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex justify-center items-center p-2 sm:p-4 backdrop-blur-sm pointer-events-auto" onWheel={e=>e.stopPropagation()}>
           <div className="bg-white rounded-lg shadow-xl w-full modal-container-wide p-4 sm:p-8 font-serif relative" onClick={(e) => e.stopPropagation()}>
             <div className="flex justify-between items-center mb-4 sm:mb-6 border-b pb-3 sm:pb-4 gap-3">
-                <h2 className="text-lg sm:text-2xl font-semibold text-gray-900 uppercase font-black tracking-wider truncate">{showMaterialTable ? (materialTableMode === 'selection' ? 'LİSTE GÖRÜNTÜLEME SEÇENEKLERİ' : materialTableMode === 'online' ? 'ONLİNE GELEN MALZEME LİSTESİ' : 'OFFLINE ÇALIŞMA MODU') : (demandToEdit ? 'Düzenle' : (draftToImport ? 'Taslak Talepten Kayıt Oluştur' : 'Yeni Kayıt'))}</h2>
+                <h2 className="text-lg sm:text-2xl font-semibold text-gray-900 uppercase font-black tracking-wider truncate">{showMaterialTable ? (materialTableMode === 'selection' ? 'LİSTE GÖRÜNTÜLEME SEÇENEKLERİ' : materialTableMode === 'online' ? 'ONLİNE GELEN MALZEME LİSTESİ' : 'OFFLINE ÇALIŞMA MODU') : (demandToEdit ? 'Düzenle' : (isBulkDraftImport ? `Toplu Taslaktan Kayıt Oluştur (${activeImportDrafts.length} Taslak)` : (hasDraftImport ? 'Taslak Talepten Kayıt Oluştur' : 'Yeni Kayıt')))}</h2>
                 <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
                   <input type="file" ref={pdfUploadInputRef} onChange={handlePdfUpload} className="hidden" accept=".pdf,application/pdf" />
                   {aiPreviewData && (
@@ -4920,28 +5078,35 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
             )}
             {showMaterialTable ? renderMaterialTableContent() : (
             <form onSubmit={handleSubmit} noValidate className="space-y-5 sm:space-y-6 max-h-[82vh] overflow-y-auto pr-1 sm:pr-2">
-                {draftToImport && !demandToEdit && (
+                {hasDraftImport && !demandToEdit && (
                   <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 sm:p-4 text-xs text-amber-900 space-y-2">
                     <div className="font-black uppercase tracking-wider flex flex-wrap items-center gap-2">
-                      <span>Taslak Talep Aktarımı</span>
-                      {draftToImport.talepNo && <span className="bg-amber-200 px-2 py-0.5 rounded font-mono">#{draftToImport.talepNo}</span>}
-                      {draftToImport.talepEden && <span>· {draftToImport.talepEden}</span>}
+                      <span>{isBulkDraftImport ? `Toplu Taslak Talep Aktarımı (${activeImportDrafts.length} Taslak Tek Talepte Birleştirilecek)` : 'Taslak Talep Aktarımı'}</span>
+                      {activeImportDrafts.map((d, i) => (
+                        <span key={`${d.talepNo || i}-${d.rowIndex}`} className="bg-amber-200 px-2 py-0.5 rounded font-mono">
+                          {d.talepNo ? `#${d.talepNo}` : `Satır ${d.rowIndex}`}{d.talepEden ? ` · ${d.talepEden}` : ''}
+                        </span>
+                      ))}
                     </div>
-                    <p className="font-bold">Lütfen EBYS Numarasını girip Kaydet butonuna basınız. Kayıt tamamlandığında portalda A sütununa EBYS numarası ve Durum sütununa &quot;ONAYLANDI(TASKLINE TAKİBİ BAŞLADI)&quot; yazılacaktır.</p>
-                    {hasSignedDocument(draftToImport) && (
-                      <div className="bg-emerald-50 border border-emerald-300 rounded-lg p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-emerald-900">
+                    <p className="font-bold">
+                      {isBulkDraftImport
+                        ? `Lütfen ortak EBYS Numarasını girip (veya PDF yükleyip) Kaydet butonuna basınız. Tek talep olarak kaydedilecek, ilk akış notuna "${buildCombinedDraftInitialNote(activeImportDrafts)}" yazılacak ve portalda birleştirilen ${activeImportDrafts.length} taslağın tamamına aynı EBYS No ile "ONAYLANDI(TASKLINE TAKİBİ BAŞLADI)" yazılacaktır.`
+                        : 'Lütfen EBYS Numarasını girip Kaydet butonuna basınız. Kayıt tamamlandığında portalda A sütununa EBYS numarası ve Durum sütununa "ONAYLANDI(TASKLINE TAKİBİ BAŞLADI)" yazılacaktır.'}
+                    </p>
+                    {activeImportDrafts.filter(hasSignedDocument).map((d, idx) => (
+                      <div key={`doc-${d.talepNo || idx}-${d.rowIndex}`} className="bg-emerald-50 border border-emerald-300 rounded-lg p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-emerald-900">
                         <div className="space-y-0.5">
                           <div className="font-black uppercase tracking-wider flex items-center gap-1.5">
                             <Icons.CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
-                            <span>{draftToImport.islakImzaliBelge ? draftToImport.islakImzaliBelge : 'BELGE GÖR (YÜKLENDİ)'}</span>
+                            <span>{d.talepNo ? `#${d.talepNo} — ` : ''}{d.islakImzaliBelge ? d.islakImzaliBelge : 'BELGE GÖR (YÜKLENDİ)'}</span>
                           </div>
-                          {(draftToImport.belgeYuklemeTarihi || draftToImport.tarih) && (
-                            <div className="text-[11px] font-bold">Belge Yükleme Tarihi: <span className="font-mono">{draftToImport.belgeYuklemeTarihi || draftToImport.tarih}</span></div>
+                          {(d.belgeYuklemeTarihi || d.tarih) && (
+                            <div className="text-[11px] font-bold">Belge Yükleme Tarihi: <span className="font-mono">{d.belgeYuklemeTarihi || d.tarih}</span></div>
                           )}
                         </div>
                         <button
                           type="button"
-                          onClick={() => setShowSignedDocGuide(true)}
+                          onClick={() => { setSignedDocDraft(d); setShowSignedDocGuide(true); }}
                           className="relative px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-black uppercase tracking-wider shadow-sm flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
                         >
                           <Icons.Eye className="w-4 h-4" />
@@ -4951,7 +5116,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
                           </span>
                         </button>
                       </div>
-                    )}
+                    ))}
                   </div>
                 )}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
@@ -5337,9 +5502,11 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
                 <p className="text-xs sm:text-sm font-bold text-gray-700 leading-relaxed">
                   {demandToEdit
                     ? "Talep değişikliklerini kaydetmek istediğinizden emin misiniz?"
-                    : draftToImport
-                      ? `EBYS No "${formData.ebysNumber}" ile yeni talebi kaydedip portalda "ONAYLANDI(TASKLINE TAKİBİ BAŞLADI)" olarak güncellemek istiyor musunuz?`
-                      : "Yeni talebi kaydetmek istediğinizden emin misiniz?"}
+                    : isBulkDraftImport
+                      ? `EBYS No "${formData.ebysNumber}" ile birleştirilmiş yeni talebi kaydedip portalda seçili ${activeImportDrafts.length} taslağın tamamına aynı EBYS numarasını ve "ONAYLANDI(TASKLINE TAKİBİ BAŞLADI)" durumunu işlemek istiyor musunuz?`
+                      : hasDraftImport
+                        ? `EBYS No "${formData.ebysNumber}" ile yeni talebi kaydedip portalda "ONAYLANDI(TASKLINE TAKİBİ BAŞLADI)" olarak güncellemek istiyor musunuz?`
+                        : "Yeni talebi kaydetmek istediğinizden emin misiniz?"}
                 </p>
                 <div className="flex justify-end gap-2 pt-2 border-t border-gray-100">
                   <button
@@ -5367,8 +5534,8 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
           />
           <SignedDocumentGuideModal
               isOpen={showSignedDocGuide}
-              onClose={() => setShowSignedDocGuide(false)}
-              draft={draftToImport}
+              onClose={() => { setShowSignedDocGuide(false); setSignedDocDraft(null); }}
+              draft={signedDocDraft || activeImportDrafts[0] || null}
           />
         </div>
       );
@@ -5693,7 +5860,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
     };
 
     // --- TaslakTaleplerModal (Onay Bekleyen Talepler Portalı) ---
-    const TaslakTaleplerModal = ({ isOpen, onClose, drafts, outOfTrackingDrafts = [], isLoading, error, scriptNeedsUpdate, onRefresh, onTransferDraft, onRejectDraft, onMarkOutOfTracking, onUpdateOutOfTrackingEbys }) => {
+    const TaslakTaleplerModal = ({ isOpen, onClose, drafts, outOfTrackingDrafts = [], isLoading, error, scriptNeedsUpdate, onRefresh, onTransferDraft, onRejectDraft, onMarkOutOfTracking, onUpdateOutOfTrackingEbys, onBulkTransferDrafts }) => {
       const [searchTerm, setSearchTerm] = useState('');
       const [showOutOfTrackingOnly, setShowOutOfTrackingOnly] = useState(false);
       const [docGuideDraft, setDocGuideDraft] = useState(null);
@@ -5704,6 +5871,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
       const [ebysInput, setEbysInput] = useState('');
       const [ebysError, setEbysError] = useState('');
       const [isUpdatingEbys, setIsUpdatingEbys] = useState(false);
+      const [selectedDraftKeys, setSelectedDraftKeys] = useState(new Set());
 
       useEffect(() => {
         if (!isOpen) {
@@ -5712,6 +5880,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
           setEbysInput('');
           setEbysError('');
           setRejectConfirmDraft(null);
+          setSelectedDraftKeys(new Set());
         }
       }, [isOpen]);
 
@@ -5734,6 +5903,39 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
           (d.belgeYuklemeTarihi || '').toLocaleLowerCase('tr-TR').includes(q)
         );
       });
+
+      const toggleSelectDraft = (draftKey) => {
+        setSelectedDraftKeys(prev => {
+          const next = new Set(prev);
+          if (next.has(draftKey)) next.delete(draftKey);
+          else next.add(draftKey);
+          return next;
+        });
+      };
+
+      const allFilteredKeys = filteredDrafts.map((d, idx) => `${d.talepNo || idx}-${d.rowIndex}`);
+      const isAllSelected = allFilteredKeys.length > 0 && allFilteredKeys.every(k => selectedDraftKeys.has(k));
+
+      const handleToggleSelectAll = () => {
+        if (isAllSelected) {
+          setSelectedDraftKeys(new Set());
+        } else {
+          setSelectedDraftKeys(new Set(allFilteredKeys));
+        }
+      };
+
+      const selectedDraftsList = activeSourceList.filter((d, idx) => selectedDraftKeys.has(`${d.talepNo || idx}-${d.rowIndex}`));
+
+      const handleDirectBulkTransferClick = () => {
+        if (selectedDraftsList.length === 0) return;
+        const draftsCopy = [...selectedDraftsList];
+        setSelectedDraftKeys(new Set());
+        if (draftsCopy.length === 1) {
+          if (onTransferDraft) onTransferDraft(draftsCopy[0]);
+        } else if (onBulkTransferDrafts) {
+          onBulkTransferDrafts(draftsCopy);
+        }
+      };
 
       const handleConfirmReject = async () => {
         if (!rejectConfirmDraft || !onRejectDraft) return;
@@ -5821,7 +6023,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
               </div>
             </div>
 
-            <div className="p-3 sm:p-4 border-b border-gray-100 bg-white flex-shrink-0">
+            <div className="p-3 sm:p-4 border-b border-gray-100 bg-white flex-shrink-0 space-y-2.5">
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
                 <div className="relative flex-1 min-w-0">
                   <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
@@ -5866,6 +6068,47 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
                   </span>
                 </button>
               </div>
+
+              {/* Toplu Seçim ve Aktarma Kontrolleri */}
+              {!showOutOfTrackingOnly && filteredDrafts.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-gray-100">
+                  <div className="flex items-center gap-3">
+                    <label className="flex items-center gap-2 cursor-pointer select-none text-xs font-black text-gray-700 uppercase tracking-wide">
+                      <input
+                        type="checkbox"
+                        checked={isAllSelected}
+                        onChange={handleToggleSelectAll}
+                        className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500 cursor-pointer"
+                      />
+                      <span>{isAllSelected ? 'Tüm Seçimi Kaldır' : 'Tümünü Seç'}</span>
+                    </label>
+                    {selectedDraftKeys.size > 0 && (
+                      <span className="px-2.5 py-0.5 rounded-full bg-blue-100 text-blue-800 text-[11px] font-black tracking-wide">
+                        {selectedDraftKeys.size} Taslak Seçildi
+                      </span>
+                    )}
+                  </div>
+                  {selectedDraftKeys.size > 0 && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedDraftKeys(new Set())}
+                        className="text-xs font-bold text-gray-500 hover:text-gray-800 underline px-1 cursor-pointer"
+                      >
+                        Seçimi Temizle
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDirectBulkTransferClick}
+                        className="flex items-center gap-1.5 px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-black uppercase tracking-wider shadow-md transition-all cursor-pointer"
+                      >
+                        <Icons.ArrowRight className="w-3.5 h-3.5" />
+                        <span>Taskline'a Toplu Aktar ({selectedDraftKeys.size})</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3 sm:p-5 bg-gray-50 space-y-3" style={{ WebkitOverflowScrolling: 'touch' }}>
@@ -5911,43 +6154,58 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
                   const draftKey = `${draft.talepNo || idx}-${draft.rowIndex}`;
                   const isMarkingOut = markingOutDraftKey === draftKey;
                   const isOutOfTrackingCard = showOutOfTrackingOnly || isDraftOutOfTrackingStatus(draft.durum);
+                  const isSelected = selectedDraftKeys.has(draftKey);
                   return (
-                  <div key={draftKey} className={`bg-white border rounded-xl p-4 shadow-sm hover:shadow-md transition-all flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${isOutOfTrackingCard ? 'border-purple-200' : 'border-gray-200'}`}>
-                    <div className="space-y-2 flex-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="bg-gray-900 text-white px-2 py-0.5 rounded font-mono font-bold">{draft.talepNo || `SATIR ${draft.rowIndex}`}</span>
-                        <span className={`px-2.5 py-0.5 rounded font-black uppercase tracking-wide ${isOutOfTrackingCard ? 'bg-purple-100 text-purple-800 border border-purple-200' : 'bg-amber-100 text-amber-800'}`}>
-                          {draft.durum || (isOutOfTrackingCard ? 'TASKLINE TAKİP DIŞI' : 'ONAY BEKLİYOR')}
-                        </span>
-                        {draft.birim && <span className="bg-blue-50 text-blue-800 border border-blue-200 px-2 py-0.5 rounded font-black uppercase">{draft.birim}</span>}
-                        {signedDocAvailable && (
-                          <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 px-2.5 py-0.5 rounded font-black uppercase tracking-wide inline-flex items-center gap-1">
-                            <Icons.CheckCircle className="w-3.5 h-3.5 text-emerald-600" />
-                            {draft.islakImzaliBelge ? draft.islakImzaliBelge : 'BELGE GÖR (YÜKLENDİ)'}
-                          </span>
-                        )}
-                        {draft.tarih && <span className="text-gray-500 font-bold flex items-center gap-1"><Icons.Calendar className="w-3.5 h-3.5" />{draft.tarih}</span>}
-                      </div>
-
-                      <div className="text-sm sm:text-base font-black text-gray-900 uppercase tracking-tight break-words">
-                        {draft.kuyrukNo ? `${draft.kuyrukNo} — ` : ''}{draft.malzemeOzet || draft.formBasligi || 'İSİMSİZ TASLAK'}
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs text-gray-600 uppercase font-bold">
-                        {draft.talepTuru && <div><span className="text-gray-400">TALEP TÜRÜ:</span> {draft.talepTuru}</div>}
-                        {draft.formBasligi && <div><span className="text-gray-400">FORM BAŞLIĞI:</span> {draft.formBasligi}</div>}
-                        {draft.talepEden && <div><span className="text-gray-400">TALEP EDEN:</span> {draft.talepEden}</div>}
-                        {draft.malzemeOzet && <div className="sm:col-span-2"><span className="text-gray-400">MALZEME / İŞLEM ÖZETİ:</span> {draft.malzemeOzet}</div>}
-                      </div>
-
-                      {signedDocAvailable && (
-                        <div className="bg-emerald-50/80 border border-emerald-200 rounded-lg px-3 py-2 text-xs text-emerald-900 font-bold flex flex-wrap items-center gap-x-3 gap-y-1">
-                          <span className="font-black uppercase">Islak İmzalı Taranmış Belge Yüklendi</span>
-                          {(draft.belgeYuklemeTarihi || draft.tarih) && (
-                            <span className="text-emerald-700 font-mono">Yükleme Tarihi: {draft.belgeYuklemeTarihi || draft.tarih}</span>
-                          )}
+                  <div key={draftKey} className={`bg-white border rounded-xl p-4 shadow-sm hover:shadow-md transition-all flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${isSelected ? 'border-blue-500 ring-2 ring-blue-500/20 bg-blue-50/20' : (isOutOfTrackingCard ? 'border-purple-200' : 'border-gray-200')}`}>
+                    <div className="flex items-start gap-3.5 flex-1 min-w-0">
+                      {!showOutOfTrackingOnly && (
+                        <div className="pt-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                          <label className="flex items-center cursor-pointer p-1 -m-1 rounded-lg hover:bg-gray-100 transition-colors" title={isSelected ? 'Seçimi Kaldır' : 'Toplu Aktarım İçin Seç'}>
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleSelectDraft(draftKey)}
+                              className="w-5 h-5 text-blue-600 rounded border-2 border-gray-400 focus:ring-blue-500 cursor-pointer"
+                            />
+                          </label>
                         </div>
                       )}
+                      <div className="space-y-2 flex-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="bg-gray-900 text-white px-2 py-0.5 rounded font-mono font-bold">{draft.talepNo || `SATIR ${draft.rowIndex}`}</span>
+                          <span className={`px-2.5 py-0.5 rounded font-black uppercase tracking-wide ${isOutOfTrackingCard ? 'bg-purple-100 text-purple-800 border border-purple-200' : 'bg-amber-100 text-amber-800'}`}>
+                            {draft.durum || (isOutOfTrackingCard ? 'TASKLINE TAKİP DIŞI' : 'ONAY BEKLİYOR')}
+                          </span>
+                          {draft.birim && <span className="bg-blue-50 text-blue-800 border border-blue-200 px-2 py-0.5 rounded font-black uppercase">{draft.birim}</span>}
+                          {signedDocAvailable && (
+                            <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 px-2.5 py-0.5 rounded font-black uppercase tracking-wide inline-flex items-center gap-1">
+                              <Icons.CheckCircle className="w-3.5 h-3.5 text-emerald-600" />
+                              {draft.islakImzaliBelge ? draft.islakImzaliBelge : 'BELGE GÖR (YÜKLENDİ)'}
+                            </span>
+                          )}
+                          {draft.tarih && <span className="text-gray-500 font-bold flex items-center gap-1"><Icons.Calendar className="w-3.5 h-3.5" />{draft.tarih}</span>}
+                        </div>
+
+                        <div className="text-sm sm:text-base font-black text-gray-900 uppercase tracking-tight break-words">
+                          {draft.kuyrukNo ? `${draft.kuyrukNo} — ` : ''}{draft.malzemeOzet || draft.formBasligi || 'İSİMSİZ TASLAK'}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs text-gray-600 uppercase font-bold">
+                          {draft.talepTuru && <div><span className="text-gray-400">TALEP TÜRÜ:</span> {draft.talepTuru}</div>}
+                          {draft.formBasligi && <div><span className="text-gray-400">FORM BAŞLIĞI:</span> {draft.formBasligi}</div>}
+                          {draft.talepEden && <div><span className="text-gray-400">TALEP EDEN:</span> {draft.talepEden}</div>}
+                          {draft.malzemeOzet && <div className="sm:col-span-2"><span className="text-gray-400">MALZEME / İŞLEM ÖZETİ:</span> {draft.malzemeOzet}</div>}
+                        </div>
+
+                        {signedDocAvailable && (
+                          <div className="bg-emerald-50/80 border border-emerald-200 rounded-lg px-3 py-2 text-xs text-emerald-900 font-bold flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <span className="font-black uppercase">Islak İmzalı Taranmış Belge Yüklendi</span>
+                            {(draft.belgeYuklemeTarihi || draft.tarih) && (
+                              <span className="text-emerald-700 font-mono">Yükleme Tarihi: {draft.belgeYuklemeTarihi || draft.tarih}</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     <div className="flex flex-col sm:flex-row lg:flex-col items-stretch sm:items-center lg:items-stretch justify-end gap-2.5 shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-gray-100">
@@ -6312,6 +6570,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
       const lastFocusDraftSyncRef = useRef(0);
       const [isDraftsModalOpen, setIsDraftsModalOpen] = useState(false);
       const [draftToImport, setDraftToImport] = useState(null);
+      const [draftsToImport, setDraftsToImport] = useState([]);
 
       // Mobil Üst Filtre Aç/Kapa State (Normalde mobilde kapalı)
       const [isMobileFiltersOpen, setIsMobileFiltersOpen] = useState(false);
@@ -6486,8 +6745,8 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
               return colA8 === dem8;
             }
           }
-          const meta = extractDraftMetaFromDemand(demand);
-          if (meta) {
+          const metas = extractAllDraftMetasFromDemand(demand);
+          for (const meta of metas) {
             if (meta.talepNo && colA && String(meta.talepNo).trim().toUpperCase() === colA.toUpperCase()) return true;
             if (meta.rowIndex && doc.rowIndex && Number(meta.rowIndex) === Number(doc.rowIndex)) return true;
           }
@@ -6583,7 +6842,21 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
       const handleTransferDraft = (draft) => {
         setIsDraftsModalOpen(false);
         setDemandToEdit(null);
+        setDraftsToImport([]);
         setDraftToImport(draft);
+        setIsModalOpen(true);
+      };
+
+      const handleBulkTransferDrafts = (selectedDrafts) => {
+        if (!Array.isArray(selectedDrafts) || selectedDrafts.length === 0) return;
+        if (selectedDrafts.length === 1) {
+          handleTransferDraft(selectedDrafts[0]);
+          return;
+        }
+        setIsDraftsModalOpen(false);
+        setDemandToEdit(null);
+        setDraftToImport(null);
+        setDraftsToImport(selectedDrafts);
         setIsModalOpen(true);
       };
 
@@ -6632,14 +6905,18 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
         }
       };
 
-      const handleOpenAddModal = () => { setDraftToImport(null); setDemandToEdit(null); setIsModalOpen(true); };
-      const handleOpenEditModal = (demand) => { setDraftToImport(null); setDemandToEdit(demand); setIsModalOpen(true); };
-      const handleCloseModal = () => { setIsModalOpen(false); setDemandToEdit(null); setDraftToImport(null); };
+      const handleOpenAddModal = () => { setDraftToImport(null); setDraftsToImport([]); setDemandToEdit(null); setIsModalOpen(true); };
+      const handleOpenEditModal = (demand) => { setDraftToImport(null); setDraftsToImport([]); setDemandToEdit(demand); setIsModalOpen(true); };
+      const handleCloseModal = () => { setIsModalOpen(false); setDemandToEdit(null); setDraftToImport(null); setDraftsToImport([]); };
 
       const handleSaveDemand = async (demandData, shouldKeepOpen = false) => {
         const originalDemands = [...demands];
         const isEditing = !!demandData.id;
-        const activeDraft = !isEditing ? draftToImport : null;
+        const activeDrafts = !isEditing
+          ? ((Array.isArray(draftsToImport) && draftsToImport.length > 0)
+              ? draftsToImport
+              : (draftToImport ? [draftToImport] : []))
+          : [];
         let optimisticDemand;
         const { checklistItems, addAssignedToList, ...restOfData } = demandData;
 
@@ -6652,21 +6929,53 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
           }
         } else {
           const now = new Date();
-          const progressHistory = [...(checklistItems || [])];
-          if (activeDraft) {
+          const progressHistory = [];
+
+          if (activeDrafts.length > 1) {
+            const combinedNote = buildCombinedDraftInitialNote(activeDrafts);
+            if (combinedNote) {
+              progressHistory.push({
+                date: now.toISOString(),
+                description: combinedNote,
+                isSupportNote: false
+              });
+            }
+          }
+
+          if (checklistItems && checklistItems.length > 0) {
+            progressHistory.push(...checklistItems);
+          }
+
+          activeDrafts.forEach((d, idx) => {
             progressHistory.push({
-              date: now.toISOString(),
-              description: `(SİSTEM NOTU) TASLAK_KAYNAK | TALEP_NO: ${activeDraft.talepNo || ''} | SATIR: ${activeDraft.rowIndex || ''}`,
+              date: new Date(now.getTime() + 100 + idx).toISOString(),
+              description: `(SİSTEM NOTU) TASLAK_KAYNAK | TALEP_NO: ${d.talepNo || ''} | SATIR: ${d.rowIndex || ''}${restOfData.ebysNumber ? ` | ORTAK_EBYS: ${restOfData.ebysNumber}` : ''}`,
               isSupportNote: false
             });
-          }
+          });
+
+          const attachments = [];
+          activeDrafts.forEach(d => {
+            const safeDocUrl = getSafeDocumentUrl(d.belgeLinki);
+            if (hasSignedDocument(d) && safeDocUrl) {
+              attachments.push({
+                name: `${d.talepNo ? `#${d.talepNo} - ` : ''}${d.islakImzaliBelge || 'Islak İmzalı Belge'}`,
+                url: safeDocUrl,
+                type: 'document'
+              });
+            }
+          });
+
           optimisticDemand = {
             ...restOfData,
             id: Date.now(),
             createdAt: now.toISOString(),
             progressHistory,
-            attachments: [],
-            ...(activeDraft ? { draftSource: { talepNo: activeDraft.talepNo || '', rowIndex: activeDraft.rowIndex || 0 } } : {})
+            attachments,
+            ...(activeDrafts.length > 0 ? {
+              draftSource: { talepNo: activeDrafts[0].talepNo || '', rowIndex: activeDrafts[0].rowIndex || 0 },
+              draftSources: activeDrafts.map(d => ({ talepNo: d.talepNo || '', rowIndex: d.rowIndex || 0 }))
+            } : {})
           };
         }
 
@@ -6689,23 +6998,54 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
             handleCloseModal();
         } else {
             setDraftToImport(null);
+            setDraftsToImport([]);
         }
         setProcessingDemands(prev => new Set(prev).add(optimisticDemand.id));
 
         try {
           await api.saveDemand(optimisticDemand);
-          if (activeDraft) {
-            try {
-              await draftApi.approveDraft({
-                rowIndex: activeDraft.rowIndex,
-                talepNo: activeDraft.talepNo,
-                ebysNumber: optimisticDemand.ebysNumber
-              });
-              setPendingDrafts(prev => prev.filter(item => !(item.rowIndex === activeDraft.rowIndex && item.talepNo === activeDraft.talepNo)));
-              showToast('Talep oluşturuldu ve portalda ONAYLANDI(TASKLINE TAKİBİ BAŞLADI) olarak güncellendi.');
-            } catch (draftErr) {
-              console.error("Taslak portal güncelleme hatası:", draftErr);
-              showToast('Talep oluşturuldu ancak Taslak Portalı güncellenemedi: ' + (draftErr.message || 'Bağlantı hatası'), 'warning');
+          if (activeDrafts.length > 0) {
+            const approvedItems = [];
+            const failedItems = [];
+            for (const d of activeDrafts) {
+              try {
+                await draftApi.approveDraft({
+                  rowIndex: d.rowIndex,
+                  talepNo: d.talepNo,
+                  ebysNumber: optimisticDemand.ebysNumber
+                });
+                approvedItems.push(d);
+              } catch (draftErr) {
+                console.error("Taslak portal güncelleme hatası:", d.talepNo, draftErr);
+                failedItems.push({ draft: d, error: draftErr });
+              }
+            }
+
+            if (approvedItems.length > 0) {
+              const isApprovedMatch = (item) => approvedItems.some(d => item.rowIndex === d.rowIndex && item.talepNo === d.talepNo);
+              setPendingDrafts(prev => prev.filter(item => !isApprovedMatch(item)));
+              try {
+                const cachedRaw = localStorage.getItem('task_line_drafts_cache');
+                if (cachedRaw) {
+                  const cached = JSON.parse(cachedRaw);
+                  if (cached && Array.isArray(cached.drafts)) {
+                    cached.drafts = cached.drafts.filter(item => !isApprovedMatch(item));
+                    localStorage.setItem('task_line_drafts_cache', JSON.stringify(cached));
+                  }
+                }
+              } catch (e) {}
+            }
+
+            if (failedItems.length === 0) {
+              if (activeDrafts.length > 1) {
+                showToast(`${activeDrafts.length} taslak tek talepte birleştirildi ve portalda tümüne EBYS (${optimisticDemand.ebysNumber}) ile ONAYLANDI(TASKLINE TAKİBİ BAŞLADI) yazıldı.`);
+              } else {
+                showToast('Talep oluşturuldu ve portalda ONAYLANDI(TASKLINE TAKİBİ BAŞLADI) olarak güncellendi.');
+              }
+            } else if (approvedItems.length > 0) {
+              showToast(`Talep oluşturuldu. ${approvedItems.length} taslak portalda güncellendi, ${failedItems.length} taslak güncellenemedi.`, 'warning');
+            } else {
+              showToast('Talep oluşturuldu ancak Taslak Portalı güncellenemedi: ' + (failedItems[0]?.error?.message || 'Bağlantı hatası'), 'warning');
             }
           } else {
             showToast(isEditing ? 'Talep başarıyla güncellendi.' : 'Talep başarıyla oluşturuldu.');
@@ -6818,7 +7158,7 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
       };
       const handleCompleteDemand = async (demandId, completionDate, completionNote) => {
         const targetDemand = demands.find(d => d.id === demandId);
-        const draftMeta = extractDraftMetaFromDemand(targetDemand);
+        const draftMetas = extractAllDraftMetasFromDemand(targetDemand);
 
         await updateDemandProgress( demandId, d => {
             const [year, month, day] = completionDate.split('-').map(Number);
@@ -6828,14 +7168,18 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
           }, 'Talep tamamlandı.', 'Hata oluştu.'
         );
 
-        if (draftMeta && targetDemand) {
+        if (draftMetas.length > 0 && targetDemand) {
           try {
             await draftApi.completeDraft({
               ebysNumber: targetDemand.ebysNumber,
-              talepNo: draftMeta.talepNo,
-              rowIndex: draftMeta.rowIndex
+              talepNo: draftMetas[0].talepNo,
+              rowIndex: draftMetas[0].rowIndex
             });
-            showToast("Talep tamamlandı ve portalda 'İŞLEM TAMAMLANDI' olarak güncellendi.");
+            showToast(
+              draftMetas.length > 1
+                ? `Talep tamamlandı ve portalda bağlı ${draftMetas.length} taslak 'İŞLEM TAMAMLANDI' olarak güncellendi.`
+                : "Talep tamamlandı ve portalda 'İŞLEM TAMAMLANDI' olarak güncellendi."
+            );
           } catch (err) {
             console.error("Taslak portal tamamlama hatası:", err);
             showToast("Talep tamamlandı ancak Taslak Portalı güncellenemedi: " + (err.message || 'Bağlantı hatası'), "warning");
@@ -7221,8 +7565,9 @@ const LoadingCurtain = ({ isLoading, onTransitionEnd }) => {
                   onRejectDraft={handleRejectDraft}
                   onMarkOutOfTracking={handleMarkOutOfTracking}
                   onUpdateOutOfTrackingEbys={handleUpdateOutOfTrackingEbys}
+                  onBulkTransferDrafts={handleBulkTransferDrafts}
                 />
-                <DemandModal isOpen={isModalOpen} onClose={handleCloseModal} onSave={handleSaveDemand} demandToEdit={demandToEdit} draftToImport={draftToImport} storedAssignedNames={storedAssignedNames} />
+                <DemandModal isOpen={isModalOpen} onClose={handleCloseModal} onSave={handleSaveDemand} demandToEdit={demandToEdit} draftToImport={draftToImport} draftsToImport={draftsToImport} storedAssignedNames={storedAssignedNames} />
                 <DemandProgressModal isOpen={isProgressModalOpen} onClose={handleCloseProgressModal} demand={selectedDemandForProgress} currentTime={currentTime} onAddProgressItems={handleAddProgressItems} onEditDemand={handleUpdateDemandFromModal} onCompleteDemand={handleCompleteDemand} onEditProgressItem={handleEditProgressItem} onRequestDeleteProgressItem={requestProgressItemDeletion} onOpenEditModal={handleRequestEditFromProgress} onNotify={showToast} />
                 <ConfirmationModal isOpen={!!deletionTarget} onClose={handleCancelDeletion} onConfirm={handleConfirmDeletion} title="Silme Onayı" message={deletionTarget?.type === 'demand' ? "Bu talebi silmek istediğinizden emin misiniz?" : "Bu akış notunu silmek istediğinizden emin misiniz?"} />
                 {isReportModalOpen && (
